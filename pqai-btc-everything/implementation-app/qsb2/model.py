@@ -10,11 +10,13 @@ import hashlib
 
 from . import ecc
 from .script import (OP_RIPEMD160, OP_SHA1, OP_SHA256, OP_DEPTH, OP_DROP, OP_2DROP, OP_2DUP, OP_2SWAP, OP_3DUP, OP_ROT, OP_TUCK, OP_DUP, OP_OVER, OP_PICK, OP_ROLL, OP_SWAP, OP_SIZE, OP_EQUALVERIFY, OP_ADD,
-                     OP_MIN, OP_HASH160, OP_CODESEPARATOR, OP_CHECKSIG, OP_CHECKSIGVERIFY, OP_CHECKMULTISIGVERIFY,
+                     OP_MIN, OP_HASH160, OP_CODESEPARATOR, OP_CHECKSIG, OP_CHECKSIGVERIFY, OP_CHECKMULTISIG,
+                     OP_CHECKMULTISIGVERIFY,
                      MAX_OPS, MAX_SCRIPT, MAX_PUSH, MAX_STACK, parse, push_value, decode_num, encode_num, hash160,
                      find_and_delete, strip_separators)
 
 OP_ABS, OP_SUB = 0x90, 0x94                     # of the lock with tags (p2wsh_tags.py)
+OP_EQUAL = 0x87                                 # of the password locks of pytools/
 
 
 class Fail(Exception):
@@ -87,6 +89,7 @@ def run(script, stack, tx, index, amount=None, legacy=True):
                 stack.append(encode_num(len(stack[-1])))
             elif o == OP_EQUALVERIFY:
                 if pop() != pop(): raise Fail(f'OP_EQUALVERIFY at byte {here}')
+            elif o == OP_EQUAL: stack.append(b'\x01' if pop() == pop() else b'')
             elif o == OP_ADD: stack.append(encode_num(decode_num(pop()) + decode_num(pop())))
             elif o in (OP_SUB, OP_ABS):                       # arithmetic takes numbers of at most 4 bytes
                 if len(stack) < (2 if o == OP_SUB else 1): raise Fail('the stack ran out')
@@ -108,7 +111,7 @@ def run(script, stack, tx, index, amount=None, legacy=True):
                 if o == OP_CHECKSIGVERIFY:
                     if not ok: raise Fail(f'OP_CHECKSIGVERIFY at byte {here}')
                 else: stack.append(b'\x01' if ok else b'')
-            elif o == OP_CHECKMULTISIGVERIFY:
+            elif o in (OP_CHECKMULTISIG, OP_CHECKMULTISIGVERIFY):
                 nk = decode_num(pop())
                 if not 0 <= nk <= 20: raise Fail('OP_CHECKMULTISIG with a number of keys below 0 or above 20')
                 ops += nk
@@ -125,7 +128,8 @@ def run(script, stack, tx, index, amount=None, legacy=True):
                 while ok and sigs:
                     if check(sigs[0], keys[0], code): sigs.pop(0)
                     keys.pop(0); ok = len(sigs) <= len(keys)
-                if not ok: raise Fail(f'OP_CHECKMULTISIGVERIFY at byte {here}')
+                if o == OP_CHECKMULTISIG: stack.append(b'\x01' if ok else b'')
+                elif not ok: raise Fail(f'OP_CHECKMULTISIGVERIFY at byte {here}')
             else:
                 raise Fail(f'opcode {o:02x} not modelled')
             peak = max(peak, len(stack))
