@@ -151,6 +151,21 @@ with the SHA extensions), then the CPU build. The spend is about
 1,180 vB (1,065 vB at levels 77, 85 and 93) and standard, so any node relays it. `spend` also takes a `lock.json` of
 an earlier SegWit lock, with pins or with none, and spends it as before.
 
+**Several addresses, and change.** A spend takes the lock's whole coin, and can pay several addresses: give `--to`
+once for each, as `ADDRESS:SATS` for an amount, and one of them, at most, as a bare `ADDRESS`, which takes all that is
+left after the others and the fee. With no bare address, the amounts and the fee must add up to the coin exactly.
+
+```sh
+python3 -m qsb2 p2wsh new change.json --level 80    # a new lock, for the change: its address is one of the outputs
+python3 -m qsb2 p2wsh spend lock.json --outpoint TXID:VOUT --amount SATS --funding fund.hex --fee SATS \
+    --to PAYEE:50000 --to CHANGE_ADDRESS
+```
+
+The outputs enter the signature only through the digest of them all, so their number changes nothing in the search:
+each output past the first adds 31 vB (P2WPKH) or 43 vB (P2WSH or Taproot) to the spend. Change goes to a new lock,
+never back to the address of the coin being spent, which `spend` refuses: a second spend of a lock would show more of
+its openings. The change's lock is spent in its turn with a spend of its own, about 1,180 vB.
+
 **Legacy PQSB.**
 
 ```sh
@@ -159,6 +174,10 @@ python3 -m qsb2 legacy fundtx lock.json --input TXID:VOUT --input-sats S --value
 bitcoin-cli signrawtransactionwithwallet $(cat fund.unsigned.hex)    # save the signed hex as fund.hex
 python3 -m qsb2 legacy spend lock.json --funding fund.hex --to ADDRESS --fee F
 ```
+
+A Legacy spend pays one address. In a legacy digest the outputs themselves come after the nonce the solver searches,
+and the solver's builds have room there for one output, its script at most 34 bytes, at every level: `spend` refuses
+more outputs before the search, but with `--python`, which is far too slow at a real level.
 
 An ordinary wallet cannot pay a bare script, so `fundtx` builds the funding transaction. It can also sign it with the
 key of an ordinary P2WPKH output (`--key`, see [`docs/legacy.md`](docs/legacy.md)). The funding output holds the whole

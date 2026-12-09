@@ -74,7 +74,9 @@ NETWORKS = ('main', 'regtest')
 FILES = dict(lock='LOCK.json', kind='LOCK.kind.txt', address='LOCK.address.txt', deposit_key='DEPOSIT.key.json',
              deposit='DEPOSIT.address.txt', unsigned='FUND.unsigned.hex', funding='FUND.hex',
              outpoint='FUND.outpoint.txt', one_output='FUND.output.txt', prev='PREV.hex', spend='LOCK.spend.hex',
-             mined='LOCK.spend.mined.txt')            # the spend's txid and block, once it is known to be mined
+             mined='LOCK.spend.mined.txt',            # the spend's txid and block, once it is known to be mined
+             change='CHANGE.txt',                     # the new vault that takes this vault's change: its folder, from here
+             change_of='CHANGE.of.txt')               # in that vault: the vault whose change it takes, from there
 FETCH = 'https://mempool.space/api/tx/{}/hex'
 STATUS = 'https://mempool.space/api/tx/{}/status'
 PUSH_PAGES = ('https://mempool.space/tx/push', 'https://blockstream.info/tx/push')   # pages that broadcast a raw transaction
@@ -192,16 +194,22 @@ def payout_script(to):
         raise FieldError('to', f'That is not a {net} address. This vault is on {net}: enter a {net} address of yours.')
 
 
-def spend_vbytes(mode, level, to=None):
+CHANGE_SPK = bytes([0, 32]) + bytes(32)     # the output to a change vault, for its size: P2WSH, 34 bytes of script
+
+
+def spend_vbytes(mode, level, to=None, change=False):
     """The most virtual bytes the spend can take when it pays `to`, from the lock's own sizes: at most 1 vB (SegWit) or
     a few bytes (Legacy) above the spend itself, so a fee rate times this never falls under that rate. The size depends
-    on the address paid: without one yet, a P2WPKH address (22 bytes of script); a P2WSH or Taproot address is 12 more.
-    SegWit: about 1,180 vB with 8 positions and 1,065 with 9, to P2WPKH (the earlier lock, with pins: 1,061 with 9
-    positions, 1,077 or 1,125 with 8; the first lock, with no pins: 1,130 with 10 positions over 90 entries). Legacy:
-    1,748 to 1,754."""
-    spk = payout_script(to) if to else bytes(22)
+    on the addresses paid: `to` is one or a list, one output each; without one yet, a P2WPKH address (22 bytes of
+    script). A P2WSH or Taproot address is 12 more. change: one more output, to a new SegWit vault (P2WSH). SegWit: about
+    1,180 vB with 8 positions and 1,065 with 9, to P2WPKH (the earlier lock, with pins: 1,061 with 9 positions, 1,077 or
+    1,125 with 8; the first lock, with no pins: 1,130 with 10 positions over 90 entries), and 31 more for each P2WPKH
+    output past the first, 43 for P2WSH or Taproot. Legacy: 1,748 to 1,754."""
+    tos = [to] if isinstance(to, str) else list(to or [])
+    spks = [payout_script(t) if t else bytes(22) for t in tos] or [bytes(22)]     # an address not given yet: P2WPKH
+    if change: spks.append(CHANGE_SPK)
     lk = lock_of(mode, level, earlier_open(), plain_open())
-    return lk.spend_vsize(spk) if mode == 'segwit' else lk.spend_size(spk)
+    return lk.spend_vsize(spks) if mode == 'segwit' else lk.spend_size(spks)
 
 
 # ---------------------------------------------------------------- the time to sign
@@ -306,29 +314,39 @@ def short(line):
     return re.sub(r'[0-9a-fA-F]{200,}', lambda m: f'{m.group()[:64]}... ({len(m.group()):,} hex characters)', line)
 
 
-def run_job(kind, args, env_extra=None, done=None):
-    """Runs python3 -m qsb2 ARGS in the repository, and keeps what it prints. done(code, stdout) runs at the end."""
+def run_job(kind, args, env_extra=None, done=None, then=None):
+    """Runs python3 -m qsb2 ARGS in the repository, and keeps what it prints. done(code, stdout) runs at the end. then:
+    for a step of two commands, then(code, stdout), once the first ended well, gives (args, done, then) of the next,
+    or None to stop there; the step is one job, so nothing else runs between them."""
     with JOB_LOCK:
         if JOB['running']: return 'another step is still running'
         JOB.update(kind=kind, running=True, code=None, log=[], started=time.time(), ended=None)
     env = dict(os.environ, **(env_extra or {}))
-    cmd = [sys.executable, '-u', '-m', 'qsb2'] + [str(a) for a in args]
-    JOB['log'].append('$ ' + ' '.join(['python3 -m qsb2'] + [str(a) for a in args]))
+
+    def one(args):
+        out = []
+        JOB['log'].append('$ ' + ' '.join(['python3 -m qsb2'] + [str(a) for a in args]))
+        p = subprocess.Popen([sys.executable, '-u', '-m', 'qsb2'] + [str(a) for a in args], cwd=ROOT, env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        def pump(stream, keep):
+            for line in stream:
+                line = line.rstrip('\n')
+                if keep: out.append(line)
+                if not NOISE.search(line): JOB['log'].append(short(line))
+        t = threading.Thread(target=pump, args=(p.stderr, False)); t.start()
+        pump(p.stdout, True); t.join()
+        return p.wait(), out
 
     def work():
-        out = []
+        nonlocal args, done, then
         try:
-            p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-
-            def pump(stream, keep):
-                for line in stream:
-                    line = line.rstrip('\n')
-                    if keep: out.append(line)
-                    if not NOISE.search(line): JOB['log'].append(short(line))
-            t = threading.Thread(target=pump, args=(p.stderr, False)); t.start()
-            pump(p.stdout, True); t.join()
-            code = p.wait()
-            if done: done(code, out)
+            while True:
+                code, out = one(args)
+                if done: done(code, out)
+                nxt = then(code, out) if then and code == 0 else None
+                if not nxt: break
+                args, done, then = nxt
         except Exception as e:                       # noqa: BLE001
             JOB['log'].append(f'error: {e}'); code = -1
         with JOB_LOCK:
@@ -731,7 +749,16 @@ def _listed(name, d):
                 lock=got.get('lock_kind') if got else None,                         # SegWit: tags, pins or plain
                 sats=got['coin'][2] if sound and got['coin'] else None,          # of the funding the lock here can spend
                 status='damaged' if problem else 'spent' if has('mined') else 'spend built' if got['spent_by'] else 'funded' if has('funding') else 'secrets set up',
+                change_from=_named(_beside(d, read_text_in('change_of', d))),             # the vault whose change it took
+                waiting=bool(not problem and has('change_of') and change_of(d)),         # for that change: pays nothing else
                 mtime=os.path.getmtime(os.path.join(d, FILES['kind'])))
+
+
+def _named(folder):
+    """A vault's folder as the page names it: from the vaults folder, or whole when it is elsewhere; None for none."""
+    if not folder: return None
+    rel = os.path.relpath(folder, STATE['home'])
+    return rel if not rel.startswith('..') else folder
 
 
 def vaults():
@@ -797,7 +824,7 @@ def remember(**kw):
 
 def open_latest():
     """At start: the latest vault not yet spent, or a new vault."""
-    open_ = [v for v in vaults() if v['status'] not in ('spent', 'damaged')]
+    open_ = [v for v in vaults() if v['status'] not in ('spent', 'damaged') and not v.get('waiting')]
     if open_:
         v = max(open_, key=lambda x: x['mtime'])
         STATE.update(folder=v['path'], mode=v['mode'], level=v['level'], network=v['network'])
@@ -1077,6 +1104,15 @@ def api_spend_status(b):
     return r
 
 
+def node_confirmations(t):
+    """The confirmations of transaction t on the regtest node, read from any of its outputs that is still unspent, or
+    None: a spend can pay several addresses, and the first may be spent already."""
+    for i in range(len(t.outputs)):
+        coin = NODE.call('gettxout', t.txid(), i, False)
+        if coin: return coin['confirmations']
+    return None
+
+
 def spend_mined():
     """dict(txid, height) once the vault's spend is known to be mined, else None. Known from the file the regtest node's
     mining or the mainnet check wrote; without it, the regtest node is asked for the spend's coin, and the file written."""
@@ -1085,20 +1121,27 @@ def spend_mined():
     raw = vault_spend()
     if not (raw and NODE and STATE['network'] == 'regtest'): return None
     try:
-        txid = txm.parse_tx(bytes.fromhex(raw)).txid()
-        coin = NODE.call('gettxout', txid, 0, False)
-        if coin is None: return None
-        height = NODE.call('getblockcount') - coin['confirmations'] + 1
+        t = txm.parse_tx(bytes.fromhex(raw)); txid = t.txid()
+        conf = node_confirmations(t)
+        if conf is None: return None
+        height = NODE.call('getblockcount') - conf + 1
     except Exception:                                                              # noqa: BLE001
         return None
     write_file('mined', f'{txid} {height}')
     return dict(txid=txid, height=height)
 
 
+def awaits_change():
+    """A vault made to take another vault's change takes no other payment: refused, with that vault named."""
+    parent = change_of()
+    if parent: raise ValueError(f'this vault takes the change of {os.path.relpath(parent, STATE["home"])}\'s spend, and no other '
+                                'payment: do not pay it. Its funding is that spend, once built')
+
+
 def api_lock_paid(b):
     """SegWit: the payment to the lock's own address is the funding. Keeps it, and its output and amount for the spend."""
     if STATE['mode'] != 'segwit': raise ValueError('Legacy PQSB is funded through its deposit address')
-    not_spent()
+    not_spent(); awaits_change()
     addr = vault_address()
     if not addr: raise ValueError('set up the secrets first')
     raw = str(b.get('hex', '')).strip()
@@ -1190,9 +1233,176 @@ def api_funding(b):
 RELAY_FLOOR = 'The fee must be at least 1 sat/vB for SegWit PQSB. Many nodes relay nothing below that, and a vault is spent once.'
 
 
+# ---------------------------------------------------------------- several addresses, and change to a new vault
+# A spend takes the vault's whole coin. It can pay several addresses, each an amount, and one of them the rest; or send
+# the rest to a new vault, as change. The change never goes back to the vault itself: a second spend of its secrets
+# would show more of them. The new vault is made before the search, since its address is one of the outputs, and the
+# spend, once built, is its funding: it can be spent once that spend is mined, with a spend of its own (about 1,180 vB).
+MAX_OUTPUTS = 20                             # addresses one spend pays: far above need, each 31 to 43 vB
+LEGACY_ONE = ('Legacy PQSB pays one address. In a legacy signature the outputs come after the nonce the solver searches, '
+              'and its builds have room for one output only: a Legacy spend can neither pay several addresses nor send '
+              'change. To split a payment, use SegWit PQSB.')
+
+
+def change_level(level):
+    """The level of a change vault: the vault's own, or for an earlier lock of no level of the lock with tags, the
+    nearest above it."""
+    tags = [int(x) for x in LEVELS['segwit']]
+    return str(next((x for x in tags if x >= int(level)), tags[-1]))
+
+
+def _beside(folder, rel):
+    return os.path.normpath(os.path.join(folder, rel)) if rel else None
+
+
+def change_of(folder=None):
+    """The folder of the vault whose change this vault waits for, or None. A vault waits from when it is made for the
+    change until its funding is known: while that vault has no spend, or has one that pays this vault. Such a vault
+    takes no other payment, since a vault takes one."""
+    folder = folder or STATE['folder']
+    parent = _beside(folder, read_text_in('change_of', folder))
+    if not parent or read_text_in('funding', folder) or not os.path.exists(path('lock', parent)): return None
+    raw = vault_spend(parent)
+    if not raw: return parent
+    got = vault_checked(folder)
+    try: return parent if got and got['spk'] and any(s == got['spk'] for _, s in txm.parse_tx(bytes.fromhex(raw)).outputs) else None
+    except Exception: return None                                                  # noqa: BLE001
+
+
+def change_vault(parent):
+    """The change vault already made for the vault in parent and still free to take its change, or None: a sound SegWit
+    vault of the same network that names parent back, not funded and not spent."""
+    child = _beside(parent, read_text_in('change', parent))
+    if not child: return None
+    try: k = kind_at(child)
+    except VaultProblem: return None
+    if not k or k[0] != 'segwit' or k[2] != lock_network(parent) or vault_problem(child): return None
+    if change_of(child) != os.path.normpath(parent) or lock_spent(child): return None
+    return child
+
+
+def keep_change_vault(parent, child, level, network, out):
+    """The records of a change vault that p2wsh new has just made in child (out: what it printed): its own, as for any
+    vault, the vault whose change it takes, and in parent the vault that takes parent's change. True once it is sound
+    and named by parent, which the spend then pays."""
+    write_file('kind', f'segwit {level} {network}', folder=child)
+    addr = next((l.split(':', 1)[1].strip() for l in out if l.startswith('fund once:')), '')
+    if ADDRESS.match(addr): write_file('address', addr, folder=child)
+    write_file('change_of', os.path.relpath(parent, child), folder=child)
+    write_file('change', os.path.relpath(child, parent), folder=parent)
+    return change_vault(parent) == child and bool(vault_address(child))
+
+
+def settle_change(parent):
+    """Once the vault in parent has its spend, and the spend pays its change vault once: the spend is that vault's
+    funding, kept there as FUND.hex with its output in FUND.outpoint.txt, as a payment to it would be. Written once."""
+    child = _beside(parent, read_text_in('change', parent))
+    raw = vault_spend(parent)
+    if not child or not raw or read_text_in('funding', child) or change_of(child) != os.path.normpath(parent): return
+    got = vault_checked(child)
+    if not got or got['fault'] or not got['spk']: return
+    t = txm.parse_tx(bytes.fromhex(raw))
+    outs = [(i, v) for i, (v, s) in enumerate(t.outputs) if s == got['spk']]
+    if len(outs) != 1: return
+    write_file('funding', raw, folder=child); write_file('outpoint', f'{t.txid()}:{outs[0][0]} {outs[0][1]}', folder=child)
+
+
+def change_info(folder=None):
+    """For the page: the change vault of this vault, dict(name, sats, funded), once its spend pays it; else None."""
+    folder = folder or STATE['folder']
+    child, raw = _beside(folder, read_text_in('change', folder)), vault_spend(folder)
+    if not child or not raw: return None
+    got = vault_checked(child)
+    if not got or got['fault'] or not got['spk']: return None
+    sats = next((v for v, s in txm.parse_tx(bytes.fromhex(raw)).outputs if s == got['spk']), None)
+    if sats is None: return None
+    return dict(name=os.path.relpath(child, STATE['home']), sats=sats, funded=bool(read_text_in('funding', child)))
+
+
+def recipients(b):
+    """The addresses the spend asked for pays, [(address, sats or None for the rest)], and whether the rest goes to a
+    new vault as change: from b['outputs'], rows of {to, sats}, and b['change']; or from b['to'], one address that takes
+    it all. FieldError names the field to fix: to_N or sats_N of row N (to, for b['to'])."""
+    change = b.get('change') is True
+    rows, name = b.get('outputs'), (lambda k, i: f'{k}_{i}')
+    if rows is None: rows, name = [dict(to=b.get('to'))], (lambda k, i: k)
+    if not isinstance(rows, list) or not rows: raise FieldError(name('to', 0), 'Enter the address to pay: an address of yours.')
+    if len(rows) > MAX_OUTPUTS: raise ValueError(f'a spend pays at most {MAX_OUTPUTS} addresses')
+    if STATE['mode'] == 'legacy' and (len(rows) > 1 or change): raise ValueError(LEGACY_ONE)
+    got = vault_checked()
+    own = {got['spk']} if got and got['spk'] else set()
+    kept = change_vault(STATE['folder'])
+    if kept and vault_checked(kept): own.add(vault_checked(kept)['spk'])
+    out, seen = [], {}
+    for i, r in enumerate(rows):
+        if not isinstance(r, dict): raise ValueError('each address to pay is a row of an address and an amount')
+        try: to = pay_to(r.get('to'))
+        except FieldError as e: raise FieldError(name('to', i), str(e)) from None
+        spk = payout_script(to)
+        if spk in own: raise FieldError(name('to', i), 'That is the address of this vault, or of its change vault. A vault is '
+                                                       'spent once: send any change to a new vault, with "the rest goes to a new vault".')
+        if spk in seen: raise FieldError(name('to', i), f'This address is paid in row {seen[spk] + 1} already: pay it once, with the sum.')
+        seen[spk] = i
+        sats = str(r.get('sats') if r.get('sats') is not None else '').strip().replace(',', '')
+        out.append((to, amount(sats, 'amount', name('sats', i)) if sats else None))
+    empty = [i for i, (_, v) in enumerate(out) if v is None]
+    if change and empty:
+        raise FieldError(name('sats', empty[0]), 'Enter an amount for each address: the rest goes to the new vault, as change.')
+    if not change and not empty:
+        raise FieldError(name('sats', len(out) - 1), 'Leave one amount empty: that address gets the rest, after the fee. Or send '
+                                                     'the rest to a new vault, as change.')
+    if len(empty) > 1: raise FieldError(name('sats', empty[1]), 'One address only can take the rest: enter an amount here.')
+    return out, change, name
+
+
+def spend_plan(b, r):
+    """What the spend asked for pays, checked against the coin the vault holds and the fee at rate r: dict(rows, change,
+    vbytes, fee, held, rest, tos), tos the --to values of the command, in order, the rest last but for the change
+    vault's address. FieldError for a field to fix, Confirm for a fee or a change that looks like a slip."""
+    rows, change, name = recipients(b)
+    mode, level = STATE['mode'], STATE['level']
+    vb = spend_vbytes(mode, level, [t for t, _ in rows], change)
+    fee = math.ceil(r * vb)
+    if mode == 'segwit': held = int(read_text('outpoint').split()[1])
+    else: held = _parse(read_text('funding')).outputs[legacy_lock_out(read_text('funding'), b.get('one_output_ok') or False)[1]][0]
+    for i, (to, v) in enumerate(rows):
+        if v is not None and v < txm.dust(payout_script(to)):
+            raise FieldError(name('sats', i), f'At least {txm.dust(payout_script(to))} sats: nodes relay no less to an address like this.')
+    rest = held - fee - sum(v for _, v in rows if v)
+    if change:
+        later = spend_vbytes('segwit', change_level(level))           # the change vault's own spend, to one address
+        if rest < later + txm.dust(CHANGE_SPK):
+            raise FieldError(name('sats', len(rows) - 1),
+                             f'The vault holds {held:,} sats: after these amounts and a fee of {fee:,}, {max(rest, 0):,} would be '
+                             f'left as change, too little for a vault of its own, whose spend takes about {later:,} vB. Lower an '
+                             'amount, or give the rest to one of the addresses.')
+        if 2 * math.ceil(r * later) > rest and b.get('small_change_ok') != rest:
+            raise Confirm('small_change_ok', f'The change would be {rest:,} sats. Spending it later from its own vault takes about '
+                                             f'{later:,} vB: {math.ceil(r * later):,} sats at {r:g} sat/vB, more than half of it. '
+                                             'Send it to a new vault all the same?', rest)
+    else:
+        i = next(i for i, (_, v) in enumerate(rows) if v is None)
+        if rest < txm.dust(payout_script(rows[i][0])):
+            if len(rows) == 1: raise FieldError('fee_rate', f'The vault holds {held:,} sats: a fee of {fee:,} leaves too little to pay out.')
+            raise FieldError(name('sats', i), f'The vault holds {held:,} sats: after the other amounts and a fee of {fee:,}, '
+                                              f'{max(rest, 0):,} would be left for this address, too little to pay out.')
+        rows = [(t, rest if v is None else v) for t, v in rows]
+    fee_asked(b, fee, r, held, 'the spend')
+    tos = [f'{t}:{v}' if v is not None else t for t, v in rows]
+    return dict(rows=rows, change=change, vbytes=vb, fee=fee, held=held, rest=rest, tos=tos)
+
+
 def api_spend_size(b):
-    """The spend's virtual bytes when it pays this address, for the fee shown beside the rate."""
-    return {'vbytes': spend_vbytes(STATE['mode'], STATE['level'], pay_to(b.get('to')))}
+    """The spend's virtual bytes when it pays these addresses (b['outputs'], or b['to']), and a change vault with
+    b['change'], for the fee shown beside the rate. An address not filled in yet counts as P2WPKH."""
+    rows = b.get('outputs')
+    tos = [b.get('to')] if rows is None else [str((r or {}).get('to') or '').strip() for r in rows if isinstance(r, dict)][:MAX_OUTPUTS]
+    for i, t in enumerate(tos):
+        if t:
+            try: pay_to(t)
+            except FieldError as e: raise FieldError('to' if rows is None else f'to_{i}', str(e)) from None
+    change = b.get('change') is True and STATE['mode'] == 'segwit'
+    return {'vbytes': spend_vbytes(STATE['mode'], STATE['level'], [t or None for t in tos] or None, change)}
 
 
 UNMINED = ('This vault\'s funding is not known to be mined: the check in step 2 asks mempool.space. A vault is spent once. If '
@@ -1204,10 +1414,9 @@ def api_spend(b):
     if not os.path.exists(path('lock')): raise ValueError('set up the secrets first')
     not_spent()                                       # the command refuses a second spend too: here, before anything runs
     if not read_text('funding'): raise ValueError('the funding transaction comes first (step 2)')
-    to = pay_to(b.get('to'))
     r = rate(b.get('fee_rate'), 'fee')
     if STATE['mode'] == 'segwit' and r < 1: raise FieldError('fee_rate', RELAY_FLOOR)
-    fee = math.ceil(r * spend_vbytes(STATE['mode'], STATE['level'], to))
+    recipients(b)                                     # what to fix in the rows first, before any question
     if STATE['network'] == 'main':
         funding_txid = _parse(read_text('funding')).txid()
         if 'expected_funding' in b and b['expected_funding'] != funding_txid:
@@ -1215,20 +1424,38 @@ def api_spend(b):
         if (STATE['folder'], funding_txid) not in FUNDING_MINED and b.get('unmined_ok') is not True:
             raise Confirm('unmined_ok', UNMINED)
     agreed = b.get('one_output_ok') or False
-    if STATE['mode'] == 'segwit':
-        op, sats = read_text('outpoint').split()
-        if read_text('funding'):                    # paid more than once: asked, unless this transaction was agreed to
-            _paying(_parse(read_text('funding'), op.split(':')[0]), vault_address(), 'the vault\'s address', agreed, int(op.split(':')[1]))
-        if int(sats) - fee < txm.dust(payout_script(to)):
-            raise FieldError('fee_rate', f'The vault holds {int(sats):,} sats: a fee of {fee:,} leaves too little to pay out.')
-        fee_asked(b, fee, r, int(sats), 'the spend')
-        return run_job('spend', ['p2wsh', 'spend', path('lock'), '--outpoint', op, '--amount', sats, '--to', to,
-                                 '--fee', fee, '--funding', path('funding')])
-    t = _parse(read_text('funding'))
-    fid, vout = legacy_lock_out(read_text('funding'), agreed)
-    fee_asked(b, fee, r, t.outputs[vout][0], 'the spend')
-    return run_job('spend', ['legacy', 'spend', path('lock'), '--funding', path('funding'), '--to', to, '--fee', fee,
-                             '--outpoint', f'{fid}:{vout}'])
+    parent, network = STATE['folder'], STATE['network']
+    if STATE['mode'] == 'legacy':
+        t = _parse(read_text('funding'))
+        fid, vout = legacy_lock_out(read_text('funding'), agreed)
+        plan = spend_plan(b, r)
+        return run_job('spend', ['legacy', 'spend', path('lock'), '--funding', path('funding'), '--to', plan['tos'][0],
+                                 '--fee', plan['fee'], '--outpoint', f'{fid}:{vout}'])
+    op, sats = read_text('outpoint').split()
+    if read_text('funding'):                          # paid more than once: asked, unless this transaction was agreed to
+        _paying(_parse(read_text('funding'), op.split(':')[0]), vault_address(), 'the vault\'s address', agreed, int(op.split(':')[1]))
+    plan = spend_plan(b, r)
+
+    def spend(child):
+        tos = plan['tos'] + ([vault_address(child)] if child else [])
+        return ['p2wsh', 'spend', path('lock', parent), '--outpoint', op, '--amount', sats] + \
+            [x for t in tos for x in ('--to', t)] + ['--fee', plan['fee'], '--funding', path('funding', parent)]
+
+    def spent(code, out):
+        if code == 0: settle_change(parent)
+    if not plan['change']: return run_job('spend', spend(None), done=spent)
+    child = change_vault(parent)
+    if child:                                         # made by an earlier try that signed nothing: taken again
+        return run_job('spend', spend(child), done=spent)
+    child, level = next_vault(), change_level(STATE['level'])
+    os.makedirs(child)                                # its name is taken from now on
+
+    def then(code, out):
+        if not keep_change_vault(parent, child, level, network, out):
+            JOB['log'].append('not signed: the change vault could not be made sound, and nothing was spent'); return None
+        JOB['log'].append(f'the change vault: {child}, SegWit PQSB at level {level}')
+        return spend(child), spent, None
+    return run_job('spend', ['p2wsh', 'new', path('lock', child), '--level', level, '--network', network], then=then)
 
 
 # ---------------------------------------------------------------- the page's own regtest node
@@ -1341,7 +1568,7 @@ def api_node_pay(b):
     sats = amount(b.get('sats'), 'amount')
     if not os.path.exists(path('lock')): raise ValueError('set up the secrets first')
     if read_text('funding'): raise ValueError('this vault is funded already')
-    not_spent()
+    not_spent(); awaits_change()
     to = vault_address() if STATE['mode'] == 'segwit' else api_deposit({})['address']
     txid = NODE.call('sendtoaddress', to, round(sats / 1e8, 8)); NODE.call('generatetoaddress', 1, NODE.addr)
     raw = NODE.call('gettransaction', txid)['hex']
@@ -1367,7 +1594,7 @@ def legacy_mined():
         if not vault or not vault['coin']: return False, False
         fid, vout, _ = vault['coin']
     funded = NODE.call('gettxout', fid, vout, False) is not None
-    return funded, bool(spend) and NODE.call('gettxout', spend.txid(), 0, False) is not None
+    return funded, bool(spend) and node_confirmations(spend) is not None
 
 
 def funding_mined():
@@ -1419,7 +1646,20 @@ def node_state():
 
 
 def state():
+    settle()                                       # before the look: what it writes is then what the look sees
     with one_look(): return _state()
+
+
+def settle():
+    """A spend built with change is the change vault's funding: kept there once the spend is (settle_change), seen from
+    either vault, so that a step cut short in between is finished at the next look."""
+    if not (os.path.exists(path('change')) or os.path.exists(path('change_of'))): return    # most vaults: nothing read
+    try:
+        if vault_problem(): return
+        if read_text('change'): settle_change(STATE['folder'])
+        parent = change_of()
+        if parent and not vault_problem(parent): settle_change(parent)
+    except (OSError, ValueError): pass             # the look says what is wrong with the files
 
 
 def _state():
@@ -1432,9 +1672,13 @@ def _state():
     got = None if problem else vault_checked()
     if got and got['fault']: problem, got = problem_of(got), None             # changed between the two looks
     spent = bool(read_text('spend') or (got and got['spent_by']))                # nor does a vault that has its spend
+    parent = None if problem else change_of()                                    # nor one that waits for change
     return dict(settings=dict(STATE), levels=LEVELS, default_level=DEFAULT_LEVEL, files={k: os.path.exists(path(k)) for k in FILES},
                 vaults=vaults(), vault=name, problem=problem,
-                folder_kind=folder_kind(), lock_kind=got.get('lock_kind') if got else None, address=got['address'] if got and not got['fault'] and not spent else '',
+                folder_kind=folder_kind(), lock_kind=got.get('lock_kind') if got else None,
+                address=got['address'] if got and not got['fault'] and not spent and not parent else '',
+                change=None if problem else change_info(), change_of=os.path.relpath(parent, STATE['home']) if parent else None,
+                change_from=_named(_beside(STATE['folder'], read_text('change_of'))),
                 deposit='' if problem or spent else published_deposit(),
                 outpoint=read_text('outpoint'), unsigned=read_text('unsigned'), funding=read_text('funding'),
                 spend='' if problem else vault_spend(), funding_mined=False if problem else funding_mined(),
@@ -1797,6 +2041,14 @@ body.damaged .work, body.damaged .panel { display: none !important; }
 .address { font: 15px/1.45 var(--mono); word-break: break-all; padding: 12px 14px; background: var(--tint); border: 1px solid var(--line); border-radius: 8px; }
 .callout { padding: 10px 14px; border-radius: 8px; background: var(--tint); font-size: 14px; overflow-wrap: anywhere; }
 .callout .row { margin-top: 10px; }
+.rcpts { display: grid; gap: 10px; margin-top: 8px; }
+.rrow { display: grid; grid-template-columns: minmax(0, 1fr) minmax(120px, 12em) auto; gap: 10px; align-items: end; }
+.rrow button { min-height: 40px; }
+@media (max-width: 640px) { .rrow { grid-template-columns: 1fr; } }
+fieldset.rest { border: 0; padding: 0; margin: 14px 0 0; display: grid; gap: 6px; font-size: 14px; }
+fieldset.rest legend { font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+fieldset.rest label { display: flex; gap: 8px; align-items: center; color: var(--ink); font-size: 14px; }
+body.legacy .segonly, body:not(.legacy) .legonly { display: none; }
 #luck { margin: 12px 0 16px; max-width: 78ch; }
 .callout.ok { background: var(--ok-bg); color: var(--ink); }
 pre { background: var(--tint); border-radius: 8px; padding: 10px 12px; overflow: auto; max-height: 120px; font: 12.5px/1.45 var(--mono);
@@ -1941,6 +2193,7 @@ body:not(.learn) #learn { display: none; }
 <section class="panel" id="st2" role="tabpanel" aria-labelledby="tb2">
   <div class="body">
     <h2 class="paneltitle">Fund PQSB vault</h2>
+    <p class="callout hidden" id="awaits" role="status"></p>
     <p class="warn hidden" id="used" role="alert">This vault's lock has its spend already, and a vault is spent once: do not pay it again. Its spend is in step 3. Start a new vault for another payment.</p>
     <div class="nodepay hidden" id="nodepay">
       <p>Fund it from the regtest node's wallet: one click pays the vault, mines the payment and records it as the vault's
@@ -2032,11 +2285,27 @@ body:not(.learn) #learn { display: none; }
     <h2 class="paneltitle">Spend PQSB</h2>
     <p class="mute" id="spend_note"></p>
     <p class="callout hidden" id="fund_first"></p>
-    <div class="grid"><label>Pay to, an address of yours<input id="to" class="code" spellcheck="false" oninput="sized(); toNote()"><span class="mute hidden" id="to_note">An address of the regtest wallet, filled in for you. Change it to pay elsewhere.</span></label>
-      <label>Fee, sat/vB<input id="spend_rate" inputmode="decimal" value="2" oninput="fees()"></label></div>
+    <h3>Pay to</h3>
+    <div id="rcpts" class="rcpts"></div>
+    <span class="mute hidden" id="to_note">An address of the regtest wallet, filled in for you. Change it to pay elsewhere.</span>
+    <div class="row segonly"><button class="quiet" type="button" id="b_add" onclick="addRow()">Add an address</button>
+      <span class="mute">A spend can pay several addresses, each an amount.</span></div>
+    <p class="note legonly">Legacy PQSB pays one address: its solver has room for one output only, so a Legacy spend cannot
+      split a payment or send change.</p>
+    <fieldset class="rest segonly" id="restset"><legend>The rest, after these amounts and the fee</legend>
+      <label><input type="radio" name="rest" value="row" checked onchange="restChanged()"><span>goes to the address whose amount is left empty</span></label>
+      <label><input type="radio" name="rest" value="change" onchange="restChanged()"><span>goes to a new vault, as change</span></label>
+    </fieldset>
+    <p class="note hidden" id="change_note">The vault is spent whole, so the change goes to a new vault with secrets of its own,
+      never back to this one: a second spend of this vault would show more of its secrets. The new vault is made before the
+      search, since its address is in the spend, and this spend is its funding. Spending the change later takes a spend of
+      its own, about the same size as this one.</p>
+    <div class="grid"><label>Fee, sat/vB<input id="spend_rate" inputmode="decimal" value="2" oninput="fees()"></label></div>
     <p class="mute" id="spend_fee"></p>
-    <div class="row"><button id="b_spend" onclick="post('/api/spend', {to: v('to'), fee_rate: v('spend_rate'), expected_funding: S.explorer.funding || undefined}, {to: 'to', fee_rate: 'spend_rate'})">Search and build the spend</button></div>
+    <div class="row"><button id="b_spend" onclick="spendNow()">Search and build the spend</button></div>
     <div id="spend_box" class="hidden"><p class="callout ok" id="spend_done"></p>
+      <p class="callout hidden" id="change_box"><span id="change_text"></span>
+        <span class="row"><button class="quiet" id="b_change" type="button">Open the change vault</button></span></p>
       <pre id="spend"></pre><div class="row"><button class="quiet" onclick="copy('spend')">Copy hex</button>
         <button class="hidden" id="b_mine_spend" onclick="post('/api/node/mine', {what: 'spend'})">Send it to the regtest node and mine it</button>
         <button class="hidden" id="b_spend_check" onclick="spendCheck()">Check that it is mined</button>
@@ -2112,7 +2381,7 @@ function levelOptions(m, pick) {
   el('level').value = S.levels[m].includes(pick) ? pick : S.default_level[m];
 }
 function modeChanged() { levelOptions(mode(), null); save(); }
-function netChanged() { el('to').value = ''; toSeen = null; clearFieldErrs(); save(); }   // an address of the other network pays nothing here
+function netChanged() { drawRows([{to: '', sats: ''}]); toSeen = null; clearFieldErrs(); save(); }   // an address of the other network pays nothing here
 function settingsBody(extra) { return Object.assign({network: net(), mode: mode(), level: v('level'), hardware: v('hardware'),
                                                       bitcoin_bin: v('bitcoin_bin')}, extra || {}); }
 function save() { post('/api/settings', settingsBody()); }
@@ -2148,7 +2417,7 @@ document.addEventListener('click', e => { if (!e.target.closest('.fwrap')) menu(
 function openVault(name) { if (S && name && name !== S.vault) post('/api/vault', {name}); }
 const vname = x => x.name === '.' ? '(vaults folder)' : x.name;
 const vdesc = x => x.fresh ? 'New: choose its settings below, then set up its secrets' :
-  !x.mode ? 'Its record cannot be read' : `${MODE_NAME[x.mode]} PQSB · ${x.level} bits${x.network ? ' · ' + (x.network === 'main' ? 'mainnet' : 'regtest') : ''}${x.lock === 'pins' || x.lock === 'plain' ? ' · earlier lock' : ''}`;
+  !x.mode ? 'Its record cannot be read' : `${MODE_NAME[x.mode]} PQSB · ${x.level} bits${x.network ? ' · ' + (x.network === 'main' ? 'mainnet' : 'regtest') : ''}${x.lock === 'pins' || x.lock === 'plain' ? ' · earlier lock' : ''}${x.change_from ? ' · change of ' + x.change_from : ''}`;
 function vaultList(s) {
   const keep = shown(), cur = s.vault, all = s.vaults;
   const kept = x => x.status === 'damaged' || keep.includes(x.status);       // a damaged vault is never filtered away
@@ -2190,24 +2459,58 @@ function fundtx(withKey) {
 }
 function fees() {
   if (!S) return;
-  const f = parseFloat(v('fund_rate')), s = parseFloat(v('spend_rate'));
-  el('fund_fee').textContent = f > 0 && S.vbytes.funding ? `About ${S.vbytes.funding.toLocaleString()} vB: a fee of ${Math.ceil(f * S.vbytes.funding).toLocaleString()} sats, taken from your payment.` : '';
-  const vb = SIZE.vb || S.vbytes.spend;                     // for the address entered, once the tool has sized it
-  el('spend_fee').textContent = SIZE.err ? SIZE.err : s > 0 ? `About ${vb.toLocaleString()} vB: a fee of ${Math.ceil(s * vb).toLocaleString()} sats, taken from the vault.` : '';
+  const f = parseFloat(v('fund_rate')), s = parseFloat(v('spend_rate')), n = x => x.toLocaleString();
+  el('fund_fee').textContent = f > 0 && S.vbytes.funding ? `About ${n(S.vbytes.funding)} vB: a fee of ${n(Math.ceil(f * S.vbytes.funding))} sats, taken from your payment.` : '';
+  const vb = SIZE.vb || S.vbytes.spend, fee = Math.ceil(s * vb);          // for the addresses entered, once sized
+  let text = SIZE.err ? SIZE.err : s > 0 ? `About ${n(vb)} vB: a fee of ${n(fee)} sats, taken from the vault.` : '';
+  const rows = readRows(), change = changeOn(), held = S.outpoint ? Number(S.outpoint.split(' ')[1]) : null;
+  if (!SIZE.err && s > 0 && held && (rows.length > 1 || change)) {       // the split of the vault's coin, as it would be
+    const amounts = rows.map(r => r.sats === '' ? null : Number(r.sats.replace(/,/g, '')));
+    const rest = held - fee - amounts.reduce((a, x) => a + (x > 0 ? x : 0), 0);
+    if (amounts.some(x => x !== null && !(x > 0))) { /* an amount to fix: the tool says which when asked */ }
+    else if (rest < 0) text += ` The amounts and the fee come to more than the vault's ${n(held)} sats.`;
+    else if (change) text += ` The rest, ${n(rest)} sats, goes to a new vault, as change.`;
+    else if (amounts.filter(x => x === null).length === 1) text += ` The address left empty gets the rest, ${n(rest)} sats.`;
+  }
+  el('spend_fee').textContent = text;
 }
-// The spend's size depends on the address it pays (a P2WSH or Taproot address takes 12 vB more than P2WPKH): asked of
-// the tool for the address entered, and again when the vault or its level changes.
+// The addresses the spend pays, a row each: an address and an amount, one amount left empty for the rest, unless the
+// rest goes to a new vault, as change. Their ids are to_N and sats_N, the fields the tool names when one is to fix.
+function readRows() { return [...el('rcpts').querySelectorAll('.rrow')].map((_, i) => ({to: v('to_' + i), sats: v('sats_' + i)})); }
+const changeOn = () => !!S && S.settings.mode === 'segwit' && (document.querySelector('input[name=rest]:checked') || {}).value === 'change';
+function drawRows(rows) {
+  const many = rows.length > 1, ph = changeOn() ? 'sats' : (many ? 'empty: the rest' : 'empty: all of it, less the fee');
+  el('rcpts').innerHTML = rows.map((r, i) => `<div class="rrow"><label>Address${many ? ' ' + (i + 1) : ''}, an address of yours or the payee's<input id="to_${i}" class="code" spellcheck="false" value="${esc(r.to)}"></label>` +
+    `<label class="segonly">Amount, sats<input id="sats_${i}" inputmode="numeric" placeholder="${esc(ph)}" value="${esc(r.sats)}"></label>` +
+    (many ? `<button type="button" class="quiet" data-rm="${i}" aria-label="Remove address ${i + 1}">Remove</button>` : '<span></span>') + '</div>').join('');
+  el('b_add').disabled = rows.length >= 20; sized(); toNote();
+}
+function addRow() { const r = readRows(); r.push({to: '', sats: ''}); drawRows(r); el('to_' + (r.length - 1)).focus(); }
+function restChanged() { el('change_note').classList.toggle('hidden', !changeOn()); clearFieldErrs(); drawRows(readRows()); }
+el('rcpts').addEventListener('input', () => { sized(); toNote(); fees(); });
+el('rcpts').addEventListener('click', e => { const b = e.target.closest('[data-rm]'); if (!b) return;
+  const r = readRows(); r.splice(Number(b.dataset.rm), 1); clearFieldErrs(); drawRows(r); });
+function spendNow() {
+  const rows = readRows(), fields = {fee_rate: 'spend_rate', to: 'to_0'};
+  rows.forEach((_, i) => { fields['to_' + i] = 'to_' + i; fields['sats_' + i] = 'sats_' + i; });
+  post('/api/spend', {outputs: S.settings.mode === 'segwit' ? rows : rows.slice(0, 1).map(r => ({to: r.to})), change: changeOn(),
+                      fee_rate: v('spend_rate'), expected_funding: S.explorer.funding || undefined}, fields);
+}
+// The spend's size depends on the addresses it pays (a P2WSH or Taproot address takes 12 vB more than P2WPKH, and each
+// output past the first 31 to 43 vB): asked of the tool for the addresses entered, and again when the vault changes.
 let SIZE = {key: null, vb: null, err: null}, sizeTimer = null;
 function sized() { clearTimeout(sizeTimer); sizeTimer = setTimeout(sizeNow, 250); }
 async function sizeNow() {
   if (!S) return;
-  const to = v('to'), key = JSON.stringify([to, S.vault, S.settings.mode, S.settings.level, S.settings.network]);
+  const tos = readRows().map(r => r.to), change = changeOn();
+  const key = JSON.stringify([tos, change, S.vault, S.settings.mode, S.settings.level, S.settings.network]);
   if (key === SIZE.key) return;
   const next = {key, vb: null, err: null};
-  if (to) { try { next.vb = (await call('/api/spend_size', {to})).vbytes; } catch (e) { next.err = e.message; } }
-  if (v('to') !== to) return;                                // typed on meanwhile: the later answer wins
+  try { next.vb = (await call('/api/spend_size', {outputs: tos.map(to => ({to})), change})).vbytes; } catch (e) { next.err = e.message; }
+  if (JSON.stringify(readRows().map(r => r.to)) !== JSON.stringify(tos) || changeOn() !== change) return;   // typed on meanwhile
   SIZE = next; fees();
 }
+drawRows([{to: '', sats: ''}]);                              // one row to begin with, once the code it calls is defined
 function tab(t) {
   el('tab_w').classList.toggle('hidden', t !== 'w'); el('tab_k').classList.toggle('hidden', t !== 'k');
   el('tw').setAttribute('aria-selected', t === 'w'); el('tk').setAttribute('aria-selected', t === 'k');
@@ -2288,7 +2591,7 @@ function spendDone(s, up) {          // what is left to do once the spend is bui
     : `Spend built, not sent yet. Copy the hex below and submit it to a miner, such as <a href="https://slipstream.mara.com/" ${OUT}>MARA Slipstream</a>, once the funding is mined. Then check that it is mined.`;
 }
 let toSeen = null;                   // the vault whose pay-to field the regtest wallet's address was offered to
-function toNote() { el('to_note').classList.toggle('hidden', !(S && S.node && S.settings.network === 'regtest' && v('to') && v('to') === S.node.address)); }
+function toNote() { const t = el('to_0') ? v('to_0') : ''; el('to_note').classList.toggle('hidden', !(S && S.node && S.settings.network === 'regtest' && t && t === S.node.address)); }
 function renderTabs() {
   for (const n of [1, 2, 3]) { const on = n === active; el('tb' + n).setAttribute('aria-selected', on); el('tb' + n).tabIndex = on ? 0 : -1; el('st' + n).hidden = !on; }
 }
@@ -2313,7 +2616,8 @@ async function refresh(force) {
   if (vk !== drawn.vk) { vaultList(s); drawn.vk = vk; }
   drawn.vault = s.vault;
   if (switched) {                         // another vault: what was typed for the last one does not carry over
-    for (const k of ['to', 'sw_txid', 'sw_hex', 'paid_txid', 'paid_hex', 'coin', 'coin_sats', 'value', 'fund_fee_sats', 'change', 'signed', 'key_path', 'prev_hex']) el(k).value = '';
+    drawRows([{to: '', sats: ''}]); document.querySelector('input[name=rest][value=row]').checked = true; el('change_note').classList.add('hidden');
+    for (const k of ['sw_txid', 'sw_hex', 'paid_txid', 'paid_hex', 'coin', 'coin_sats', 'value', 'fund_fee_sats', 'change', 'signed', 'key_path', 'prev_hex']) el(k).value = '';
     el('spend_rate').value = '2'; el('fund_rate').value = '2'; clearFieldErrs();
     for (const k of ['sw_paste', 'lg_paste']) el(k).open = false;
   }
@@ -2327,6 +2631,10 @@ async function refresh(force) {
   if (hk !== drawn.hw) { el('hardware').innerHTML = s.hardware.map(h => `<option value="${esc(h.key)}">${esc(h.label)}</option>`).join(''); drawn.hw = hk; }
   if (document.activeElement !== el('hardware')) el('hardware').value = st.hardware;
   el('slip').classList.toggle('hidden', seg);
+  if (document.body.classList.contains('legacy') !== !seg) {    // Legacy PQSB pays one address, with no change
+    document.body.classList.toggle('legacy', !seg);
+    if (!seg) { document.querySelector('input[name=rest][value=row]').checked = true; drawRows(readRows().slice(0, 1).map(r => ({to: r.to, sats: ''}))); }
+  }
   el('vname').textContent = s.vault === '.' ? '(vaults folder)' : s.vault; el('vpath').textContent = st.folder;
   el('problem').textContent = s.problem || ''; el('problem').classList.toggle('hidden', !s.problem);
   document.body.classList.toggle('damaged', !!s.problem);       // no steps, and no address to pay, for a damaged vault
@@ -2342,9 +2650,9 @@ async function refresh(force) {
   el('node_text').textContent = up ? `Regtest node running: block ${node.height ?? '?'}, wallet ${node.balance != null ? Number(node.balance).toLocaleString(undefined, {maximumFractionDigits: 8}) : '?'} BTC of play coins.`
                                    : 'Regtest node: not running. Start it for a wallet of play coins that pays and mines for you.';
   el('b_node').classList.toggle('hidden', up); el('b_node_stop').classList.toggle('hidden', !up);
-  el('nodepay').classList.toggle('hidden', !(up && s.files.lock && !s.funding && !s.problem));
+  el('nodepay').classList.toggle('hidden', !(up && s.files.lock && !s.funding && !s.problem && !s.change_of));
   document.querySelectorAll('.nodeonly').forEach(x => x.classList.toggle('hidden', !up));
-  if (up && node.address && toSeen !== s.vault) { toSeen = s.vault; if (!v('to') && !s.spend) { el('to').value = node.address; sized(); } }
+  if (up && node.address && toSeen !== s.vault) { toSeen = s.vault; if (!v('to_0') && !s.spend) { el('to_0').value = node.address; sized(); } }
   toNote();
   el('b_mine_spend').textContent = seg ? 'Send it to the regtest node and mine it' : 'Mine it on the regtest node';
   document.querySelectorAll('.mainonly').forEach(x => x.classList.toggle('hidden', reg));   // regtest funds from its node only
@@ -2376,10 +2684,16 @@ async function refresh(force) {
   el('fund_segwit').classList.toggle('hidden', !seg); el('fund_legacy').classList.toggle('hidden', seg);
   el('address').textContent = s.address; el('addr_box').classList.toggle('hidden', !s.address);
   const op = s.outpoint ? s.outpoint.split(' ') : null;
-  el('outpoint').textContent = op ? `Vault funded: ${Number(op[1]).toLocaleString()} sats, in ${op[0]}. ` +
-    (up ? 'The payment is mined on the regtest node, so the vault is ready to spend.' : 'Wait for it to be mined before you broadcast the spend.') : '';
+  el('outpoint').textContent = op ? `Vault funded: ${Number(op[1]).toLocaleString()} sats, in ${op[0]}` +
+    (s.change_from ? `, the change of ${s.change_from}'s spend. ` : '. ') +
+    (s.change_from ? (up ? 'Once that spend is mined on the regtest node, the vault is ready to spend.' : 'Wait for that spend to be mined before you broadcast this one.')
+      : up ? 'The payment is mined on the regtest node, so the vault is ready to spend.' : 'Wait for it to be mined before you broadcast the spend.') : '';
   el('outpoint').classList.toggle('hidden', !op);
-  el('sw_first').classList.toggle('hidden', !!s.address || spent); el('sw_manual').classList.toggle('hidden', funded || spent);
+  const waits = !!s.change_of;                               // made for another vault's change: it takes no payment
+  el('awaits').classList.toggle('hidden', !waits);
+  el('awaits').textContent = waits ? `This vault takes the change of ${s.change_of}'s spend, and no other payment: do not pay it. ` +
+    `Its funding is that spend, once ${s.change_of} builds it. Open ${s.change_of} to go on with it.` : '';
+  el('sw_first').classList.toggle('hidden', !!s.address || spent || waits); el('sw_manual').classList.toggle('hidden', funded || spent);
   el('used').classList.toggle('hidden', !spent || funded); el('sw_next').classList.toggle('hidden', !funded || spent);
   el('lg_manual').classList.toggle('hidden', funded || reg || spent);
   const fv = s.vbytes.funding, sv = s.vbytes.spend, n = x => x.toLocaleString();
@@ -2408,6 +2722,13 @@ async function refresh(force) {
     : 'Legacy: submit the funding transaction (the hex in step 2) to a miner first. The spend is valid only once the funding is mined.';
   el('spend_note').textContent = (s.estimate.when ? `Searches for ${/^under/.test(s.estimate.when) ? '' : 'about '}${s.estimate.when} on average on the chosen hardware, then ` : 'Searches, then ') +
     'checks the spend with the model and the consensus library, and writes it only if both accept. A vault is spent once.';
+  const ch = s.change;
+  el('change_box').classList.toggle('hidden', !(spent && ch));
+  if (spent && ch) {
+    el('change_text').textContent = `Change: ${Number(ch.sats).toLocaleString()} sats to ${ch.name}, a new vault with secrets of its own. ` +
+      (ch.funded ? `This spend is its funding: once it is mined, open ${ch.name} to spend the change.` : 'Its funding is being recorded.');
+    el('b_change').onclick = () => openVault(ch.name);
+  }
   const sd = spent ? spendDone(s, up) : '';
   if (sd !== drawn.sd) { el('spend_done').innerHTML = sd; drawn.sd = sd; }
   el('b_mine_spend').classList.toggle('hidden', !(up && spent && !mined));
@@ -2627,6 +2948,26 @@ def self_test(legacy_level='124', segwit_level='64'):
             _, s = req('/api/state'); v = next((x for x in s['vaults'] if x['path'] == folder), None)
             check_(f'{mode}: the vault is spent, with the spend\'s block', bool(v) and v['status'] == 'spent' and bool(s['spend_mined'])
                    and s['spend_mined']['height'] == d.get('height'), s['spend_mined'])
+        # two addresses, each its amount, and the rest to a new vault as change; then that vault's own spend
+        req('/api/vault', {'new': True}); _, s = req('/api/state')
+        folder = s['settings']['folder']; settings(folder, 'segwit', segwit_level)
+        req('/api/new', {}); wait()
+        req('/api/node/pay', {'sats': 300_000}); wait()
+        a1, a2 = NODE.call('getnewaddress'), NODE.call('getnewaddress')
+        code, d = req('/api/spend', dict(outputs=[dict(to=a1, sats='60000'), dict(to=a2, sats='40000')], change=True, fee_rate=2)); s = wait()
+        t = txm.parse_tx(bytes.fromhex(s['spend'])) if s['spend'] else None
+        check_('segwit: two addresses paid their amounts, and the rest to a new vault made for it, in one step',
+               code == 200 and bool(t) and [v for v, _ in t.outputs[:2]] == [60_000, 40_000] and len(t.outputs) == 3
+               and bool(s['change']) and s['change']['funded'] and s['change']['sats'] == t.outputs[2][0], s['change'] or d)
+        if t:
+            check_('the spend with change passes the mempool under the default relay rules', NODE.call('testmempoolaccept', [s['spend']])[0]['allowed'])
+            req('/api/node/mine', {'what': 'spend'})
+            code, _ = req('/api/vault', {'name': s['change']['name']}); _, s2 = req('/api/state')
+            check_('the change vault opens funded by that spend, as its change', code == 200 and bool(s2['outpoint'])
+                   and s2['change_from'] == os.path.basename(folder), s2['outpoint'])
+            req('/api/spend', dict(outputs=[dict(to=NODE.call('getnewaddress'), sats='')], fee_rate=2)); s2 = wait()
+            code, d = req('/api/node/mine', {'what': 'spend'}); _, s2 = req('/api/state')
+            check_('the change vault spent and mined in its turn', code == 200 and bool(s2['spend_mined']), d)
         h = NODE.call('getblockcount'); req('/api/node', {'stop': True}); req('/api/node', {'start': True}); _, s = req('/api/state')
         check_('the node restarts on the same chain and wallet', (s['node'] or {}).get('height') == h and s['node']['balance'] > 1,
                f'block {h}')

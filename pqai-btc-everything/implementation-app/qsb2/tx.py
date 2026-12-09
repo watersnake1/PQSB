@@ -15,6 +15,13 @@ def varint(n):
     return b'\xff' + struct.pack('<Q', n)
 
 
+def outputs_size(scripts):
+    """The bytes of a transaction's outputs that pay these scripts, their count in front: for each, 8 for the amount,
+    then the script with its length. One script (bytes) is one output. A P2WPKH output is 31 bytes, P2WSH or Taproot 43."""
+    if isinstance(scripts, (bytes, bytearray)): scripts = [scripts]
+    return len(varint(len(scripts))) + sum(8 + len(varint(len(s))) + len(s) for s in scripts)
+
+
 def read_varint(b, i):
     v = b[i]
     if v < 0xfd: return v, i + 1

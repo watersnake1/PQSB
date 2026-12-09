@@ -17,6 +17,7 @@ import math
 import random
 
 from . import ecc, p2wsh, predicate as pr
+from .tx import outputs_size
 from .script import (push, num, encode_num, count_ops, separators_after, OP_ROLL, OP_PICK, OP_HASH160, OP_EQUALVERIFY,
                      OP_2DROP, OP_DROP, OP_ADD, OP_RIPEMD160, OP_OVER, OP_SIZE, OP_CHECKSIGVERIFY, OP_CODESEPARATOR,
                      OP_CHECKSIG, OP_1)
@@ -197,7 +198,8 @@ class PinLock(p2wsh.Lock):
         return [last] + [x for g in reversed(groups) for x in g] + [self.script]
 
     def spend_vsize(self, out_script):
-        """The most virtual bytes a spend paying one output with out_script can take: every witness item at its
+        """The most virtual bytes a spend can take that pays out_script, one script or a list of them, one output
+        each: every witness item at its
         longest. T has its position's length, and only the last signature (71 to 73 bytes) and a position's number
         (0 or 1 byte) can be shorter, so a spend is at most 1 vB under this. 1,060 or 1,061 with 9 positions and a
         P2WPKH output; 12 more for a P2WSH or Taproot output."""
@@ -207,7 +209,7 @@ class PinLock(p2wsh.Lock):
         items.append(len(self.script))
         size = lambda n: 1 if n < 253 else 3                               # a length's own bytes
         witness = 2 + size(len(items)) + sum(size(n) + n for n in items)   # the marker and flag, the count, the items
-        base = 4 + 1 + 41 + 1 + 8 + size(len(out_script)) + len(out_script) + 4
+        base = 4 + 1 + 41 + outputs_size(out_script) + 4
         return -(-(4 * base + witness) // 4)
 
     # ---- figures

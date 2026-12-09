@@ -208,6 +208,7 @@ def fund(mode):
     say('\n6. Fund PQSB vault')
     if read('funding'):
         say(f'  {A.path("funding")} is there already: going on with it.'); return
+    A.awaits_change()                               # made for another vault's change: it takes no payment
     level = A.STATE['level']
     if mode == 'segwit':
         addr, vb = A.vault_address(), A.spend_vbytes(mode, level)
@@ -283,20 +284,7 @@ def spend(mode, level, hw):
     if r is not None:
         t = estimates.when(estimates.seconds(mode, A.lock_of(mode, level, A.earlier_open()), r))
         say(f'  The search takes {"" if t.startswith("under") else "about "}{t} on average: it can finish much sooner or take much longer.')
-    address = A.pay_to                                       # an address of the vault's network, whose script sets the size
-
-    def fee_rate(v):
-        r = A.rate(v, 'fee')
-        if mode == 'segwit' and r < 1: raise ValueError(A.RELAY_FLOOR)
-        return r
-    to = ask('to', 'Pay to (an address of yours' + ('; the default is one of the regtest wallet)' if A.NODE else ')'),
-             A.NODE.addr if A.NODE else None, check=address)
-    vb = A.spend_vbytes(mode, level, to)
-    held = int(read('outpoint').split()[1]) if mode == 'segwit' else A._parse(read('funding')).outputs[A.legacy_lock_out(read('funding'))[1]][0]
-    while True:
-        rt = ask('spend_fee', f'Fee, sat/vB (about {vb:,} vB paying this address)', '2', check=fee_rate)
-        fee = math.ceil(rt * vb)
-        if not A.fee_slip(fee, rt, held) or yes('high_fee', f'That is a fee of {fee:,} sats ({rt:g} sat/vB), out of {held:,}: a fee is usually a few sat/vB. Use it?', 'n'): break
+    agreed = False
     if mode == 'segwit':
         op, sats = read('outpoint').split()
         paid = (A._parse(read('funding'), op.split(':')[0]), A.vault_address(), 'the vault\'s address')
@@ -305,19 +293,92 @@ def spend(mode, level, hw):
         except A.Confirm as e:                      # a funding that pays the address more than once, not asked about yet
             if not yes(e.key, '  ' + str(e).replace('\n\n', '\n  '), 'n'): raise ValueError('no spend was built')
             A._paying(*paid, e.value, int(op.split(':')[1]))
-        if int(sats) - fee < A.txm.dust(A.payout_script(to)): raise ValueError(f'the vault holds {int(sats):,} sats: a fee of {fee:,} leaves too little to pay out')
-        args = ['p2wsh', 'spend', A.path('lock'), '--outpoint', op, '--amount', sats, '--to', to, '--fee', fee,
-                '--funding', A.path('funding')]
     else:
         try: fid, vout = A.legacy_lock_out(read('funding'), False)
         except A.Confirm as e:                      # a funding that pays the lock more than once, not asked about yet
             if not yes(e.key, '  ' + str(e).replace('\n\n', '\n  '), 'n'): raise ValueError('no spend was built')
-            fid, vout = A.legacy_lock_out(read('funding'), e.value)
-        args = ['legacy', 'spend', A.path('lock'), '--funding', A.path('funding'), '--to', to, '--fee', fee, '--outpoint', f'{fid}:{vout}']
+            fid, vout = A.legacy_lock_out(read('funding'), e.value); agreed = e.value
+
+    def fee_rate(v):
+        r = A.rate(v, 'fee')
+        if mode == 'segwit' and r < 1: raise ValueError(A.RELAY_FLOOR)
+        return r
+    plan = None
+    while not plan:                                 # the addresses and the fee, asked again until they hold together
+        rows, change = recipients(mode)
+        vb = A.spend_vbytes(mode, level, [x['to'] for x in rows], change)
+        b = dict(outputs=rows, change=change, one_output_ok=agreed)
+        rt = ask('spend_fee', f'Fee, sat/vB (about {vb:,} vB paying {"these addresses" if len(rows) > 1 or change else "this address"})',
+                 '2', check=fee_rate)
+        try: plan = asked_plan(b, rt)
+        except A.FieldError as e:
+            say(f'  {e} Enter the addresses and the fee again.')
+            if ANSWERS is not None: raise ValueError(str(e)) from None
+    for (t, v), row in zip(plan['rows'], rows):
+        say(f'  {v:,} sats to {t}' + ('' if row['sats'] else ', the rest'))
+    say(f'  a fee of {plan["fee"]:,} sats' + (f', and the rest, {plan["rest"]:,} sats, to a new vault, as change' if change else ''))
+    if mode == 'segwit':
+        child = (A.change_vault(A.STATE['folder']) or make_change_vault(level)) if change else None
+        tos = plan['tos'] + ([A.vault_address(child)] if child else [])
+        args = ['p2wsh', 'spend', A.path('lock'), '--outpoint', op, '--amount', sats] + [x for t in tos for x in ('--to', t)] + \
+            ['--fee', plan['fee'], '--funding', A.path('funding')]
+    else:
+        args = ['legacy', 'spend', A.path('lock'), '--funding', A.path('funding'), '--to', plan['tos'][0], '--fee', plan['fee'],
+                '--outpoint', f'{fid}:{vout}']
     code, _ = run(args)
     if code != 0 or not read('spend'): raise ValueError('no spend was written')
     say(f'\n  {A.path("spend")}: the spend, built and not sent yet.')
+    A.settle_change(A.STATE['folder'])
+    ch = A.change_info()
+    if ch: say(f'  The change, {ch["sats"]:,} sats, goes to {ch["name"]}, a new vault: this spend is its funding. Once it is mined, '
+               f'run this again and choose {ch["name"]} to spend the change.')
     sent(mode, True)
+
+
+def recipients(mode):
+    """The addresses to pay, rows of {to, sats}, sats '' for the one that takes the rest; and whether the rest goes to a
+    new vault, as change. Legacy PQSB pays one address: its solver has room for one output only."""
+    node = A.NODE.addr if A.NODE else None
+    if mode == 'legacy':
+        to = ask('to', 'Pay to (an address of yours' + ('; the default is one of the regtest wallet)' if node else ')'), node, check=A.pay_to)
+        return [dict(to=to, sats='')], False
+    say('  A spend pays one address or several, each an amount. The vault is spent whole: the rest goes to one of the')
+    say('  addresses, or to a new vault, as change, never back to this one.')
+    rows = []
+    while True:
+        i = len(rows)
+        to = ask('to' if i == 0 else f'to_{i}', f'Address {i + 1} to pay' + ('; the default is one of the regtest wallet' if node and i == 0 else ''),
+                 node if i == 0 else None, check=A.pay_to)
+        sats = ask('sats' if i == 0 else f'sats_{i}', 'Its amount, sats (Enter: all the rest, after the fee)', '',
+                   check=lambda v: str(A.amount(v.replace(',', ''), 'amount')) if v else '')
+        rows.append(dict(to=to, sats=sats))
+        if not sats: return rows, False
+        if i + 1 >= A.MAX_OUTPUTS: return rows, True
+        if ask(f'then_{i}', 'Another address (a), or the rest to a new vault, as change (c)', 'c', ['a', 'c']) == 'c': return rows, True
+
+
+def asked_plan(b, rt):
+    """A.spend_plan with its questions asked here, a fee or a change that looks like a slip; None when one is declined,
+    so that the addresses and the fee are asked again."""
+    while True:
+        try: return A.spend_plan(b, rt)
+        except A.Confirm as e:
+            if not yes(e.key, '  ' + str(e), 'n'):
+                if ANSWERS is not None: raise ValueError(f'declined: {e}') from None
+                return None
+            b[e.key] = e.value
+
+
+def make_change_vault(level):
+    """A new vault for the change of the open vault's spend, made now: its address is one of the spend's outputs."""
+    parent, net, clevel = A.STATE['folder'], A.STATE['network'], A.change_level(level)
+    child = A.next_vault()
+    say(f'  The change goes to a new vault with secrets of its own, made now: {child}, SegWit PQSB at level {clevel}.')
+    os.makedirs(child)
+    code, out = run(['p2wsh', 'new', A.path('lock', child), '--level', clevel, '--network', net])
+    if code != 0 or not A.keep_change_vault(parent, child, clevel, net, out):
+        raise ValueError('the change vault was not made sound: nothing was signed')
+    return child
 
 
 def mined_text(what, r, mode):
@@ -431,7 +492,7 @@ def pick_vault():
         if hidden: say(f'\n{hidden} vault{"s" if hidden > 1 else ""} in {A.STATE["home"]}, none of them shown: starting a new vault.')
         return None
     say(f'\nYour vaults, in {A.STATE["home"]}' + (f' ({hidden} more hidden by --show or --hide-spent)' if hidden else '') + ':')
-    rows = [[str(i), '(vaults folder)' if v['name'] == '.' else v['name'], f"{NAMES[v['mode']]}, {v['level']} bits, {NET[v['network']]}" + (', earlier lock' if v.get('lock') in ('pins', 'plain') else ''),
+    rows = [[str(i), '(vaults folder)' if v['name'] == '.' else v['name'], f"{NAMES[v['mode']]}, {v['level']} bits, {NET[v['network']]}" + (', earlier lock' if v.get('lock') in ('pins', 'plain') else '') + (f", change of {v['change_from']}" if v.get('change_from') else ''),
              f"{v['sats']:,} sats" if v['sats'] else '', v['status']] for i, v in enumerate(vs, 1)]
     w = [max(len(r[c]) for r in rows) for c in range(5)]
     for r in rows:
@@ -512,7 +573,7 @@ def self_test(segwit_level='64', legacy_level='124'):
                 return paid
 
             script = {'vault': 'n', 'mode': {'segwit': '1', 'legacy': '2'}[mode], 'hardware': 'm', 'level': level, 'network': '2', 'node': 'n',
-                      'folder': folder, 'make': 'y', 'fund_fee': '2', 'spend_fee': '2', 'to': node.call('getnewaddress'),
+                      'folder': folder, 'make': 'y', 'fund_fee': '2', 'spend_fee': '2', 'to': node.call('getnewaddress'), 'sats': '',
                       'pay_txid': lambda: pay(read('address'), 0.001)['txid'], 'pay_hex': lambda: paid['hex'],
                       'deposit_txid': lambda: pay(read('deposit'), 0.003)['txid'], 'deposit_hex': lambda: paid['hex']}
             ANSWERS = lambda key: (lambda v: v() if callable(v) else v)(script[key])  # noqa: E731
@@ -546,7 +607,7 @@ def self_test(segwit_level='64', legacy_level='124'):
             folder = os.path.join(A.STATE['home'], f'node-{mode}')
             script = {'vault': 'n', 'mode': {'segwit': '1', 'legacy': '2'}[mode], 'network': '2', 'hardware': '1', 'level': level,
                       'folder': folder, 'make': 'y', 'node': 'y', 'node_sats': '300000', 'fund_fee': '2',
-                      'to': node.call('getnewaddress'), 'spend_fee': '2', 'mine_spend': 'y'}
+                      'to': node.call('getnewaddress'), 'sats': '', 'spend_fee': '2', 'mine_spend': 'y'}
             ANSWERS = lambda key: script[key]  # noqa: E731
             say(f'\n=== {NAMES[mode]} at level {level}, paid and mined by the regtest node, in {folder}')
             wizard()
@@ -554,6 +615,26 @@ def self_test(segwit_level='64', legacy_level='124'):
             conf = A.NODE.call('getrawtransaction', txid, True, A.NODE.call('getbestblockhash'))['confirmations'] if A.NODE and txid else 0
             ok(f'{mode}: paid from the regtest wallet, and the spend sent and mined by the node', conf == 1, txid)
             ok(f'{mode}: the vault is spent in the list of vaults', any(v['path'] == folder and v['status'] == 'spent' for v in A.vaults()))
+
+        # an amount to one address and the rest to a new vault, as change; then the change vault, chosen from the list
+        folder = os.path.join(A.STATE['home'], 'node-change')
+        script = {'vault': 'n', 'mode': '1', 'network': '2', 'hardware': '1', 'level': segwit_level, 'folder': folder, 'make': 'y',
+                  'node': 'y', 'node_sats': '300000', 'to': node.call('getnewaddress'), 'sats': '120000', 'then_0': 'c',
+                  'spend_fee': '2', 'mine_spend': 'y'}
+        ANSWERS = lambda key: script[key]  # noqa: E731
+        say(f'\n=== {NAMES["segwit"]} at level {segwit_level}: one address and change to a new vault, in {folder}')
+        wizard()
+        t = txm.parse_tx(bytes.fromhex(read('spend'))) if read('spend') else None
+        ch = A.change_info()
+        ok('segwit: the address paid its amount and the rest sent to a new vault, its funding', bool(t) and t.outputs[0][0] == 120_000
+           and bool(ch) and ch['funded'] and len(t.outputs) == 2, ch)
+        if ch:
+            vs = [v for v in A.vaults() if v['status'] in SHOW and v['status'] != 'damaged']
+            pick = str([v['name'] for v in vs].index(ch['name']) + 1)
+            script = {'vault': pick, 'to': node.call('getnewaddress'), 'sats': '', 'spend_fee': '2', 'mine_spend': 'y'}
+            say(f'\n=== the change vault, {ch["name"]}, spent in its turn')
+            wizard()
+            ok('segwit: the change vault spent and mined in its turn', bool(A.spend_mined()))
     finally:
         A.stop_node(); node.stop(); ANSWERS = None
     say(f'\n{len(failed)} failed')

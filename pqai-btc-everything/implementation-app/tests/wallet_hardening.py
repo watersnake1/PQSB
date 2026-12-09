@@ -1168,6 +1168,176 @@ class WalletTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'origin'):
             app.IndexRedirect().redirect_request(req, None, 302, 'Found', {}, 'http://localhost/private')
 
+    # ---- several addresses, and change to a new vault
+    W, S = bytes([0, 20]) + bytes(20), bytes([0, 32]) + bytes(32)        # a P2WPKH and a P2WSH output's script
+
+    def addr(self, n, wide=False, network='regtest'):
+        from qsb2 import tx as txm
+        return txm.segwit_address(network, 0, bytes([n]) * (32 if wide else 20))
+
+    def test_the_spends_size_counts_every_output(self):
+        from qsb2 import legacy_four, p2wsh_pins, p2wsh_tags
+        for lock in (p2wsh_tags.TagLock.level(80), p2wsh_pins.PinLock.level(88)):
+            one = lock.spend_vsize(self.W)
+            self.assertEqual(lock.spend_vsize([self.W]), one)
+            self.assertEqual(lock.spend_vsize([self.W, self.W]) - one, 31)      # a P2WPKH output past the first
+            self.assertEqual(lock.spend_vsize([self.W, self.S]) - one, 43)      # P2WSH or Taproot
+        lk = legacy_four.Lock.level(124)
+        self.assertEqual(lk.spend_size([self.W, self.W]) - lk.spend_size(self.W), 31)
+        self.vault(self.a)
+        one = app.spend_vbytes('segwit', '64', self.addr(1))
+        self.assertEqual(app.spend_vbytes('segwit', '64', [self.addr(1), self.addr(2, True)]) - one, 43)
+        self.assertEqual(app.spend_vbytes('segwit', '64', [self.addr(1)], change=True) - one, 43)   # the change vault: P2WSH
+        self.assertEqual(app.api_spend_size({'outputs': [{'to': self.addr(1)}, {'to': ''}], 'change': True})['vbytes'], one + 31 + 43)
+
+    def test_the_command_takes_an_amount_for_each_address_and_one_for_the_rest(self):
+        a, b, c = self.addr(1), self.addr(2), self.addr(3)
+        spk = lambda x: cli.script_of_address(x, 'regtest')                 # noqa: E731
+        self.assertEqual(cli.pay_outputs([a], 10_000, 500, 'regtest'), [(9_500, spk(a))])
+        self.assertEqual(cli.pay_outputs([f'{a}:3000', b, f'{c}:1000'], 10_000, 500, 'regtest'), [(3_000, spk(a)), (5_500, spk(b)), (1_000, spk(c))])
+        self.assertEqual(cli.pay_outputs([f'{a}:3000', f'{b}:6500'], 10_000, 500, 'regtest'), [(3_000, spk(a)), (6_500, spk(b))])
+        for tos, why in (([f'{a}:3000', f'{b}:3000'], 'do not add up'), ([a, b], 'one address only'), ([a, f'{a}:5'], 'named twice'),
+                         ([f'{a}:0', b], 'above 0'), ([f'{a}:9400', b], 'too little to pay out'), ([f'{a}:100', b], 'under the 330'),
+                         (['nonsense'], 'not an address'), ([self.addr(1, network='main')], 'not an address of regtest')):
+            with self.assertRaisesRegex(SystemExit, why, msg=tos): cli.pay_outputs(tos, 10_000, 500, 'regtest')
+        with self.assertRaisesRegex(SystemExit, 'pay any change to a new lock'):        # never back to the coin's own lock
+            cli.pay_outputs([f'{a}:1000', b], 10_000, 500, 'regtest', own=(spk(b),))
+
+    def test_legacy_takes_one_output_in_the_solver_and_says_so_before_the_search(self):
+        from qsb2 import legacy_four, legacy_four_solver as lfs
+        coin = ('ab' * 32, 0)
+        for level in sorted(legacy_four.LEVELS):
+            lock = legacy_four.Lock.level(level)
+            self.assertEqual(lfs.outputs_fit(lock, coin, [(1_000, self.W)]), '', level)
+            self.assertEqual(lfs.outputs_fit(lock, coin, [(1_000, self.S)]), '', level)
+            self.assertIn('too long for the solver', lfs.outputs_fit(lock, coin, [(1_000, self.W), (1_000, self.W)]), level)
+        with patch.object(cli, 'legacy_search_how', return_value='/a/solver'), patch.object(cli.legacy_four_solver, 'search') as searched:
+            with self.assertRaisesRegex(SystemExit, '2 output'): cli.legacy_build_spend(lock, coin, [(1_000, self.W), (1_000, self.W)])
+            searched.assert_not_called()
+
+    def test_the_page_refuses_rows_that_cannot_be_paid_before_anything_runs(self):
+        from qsb2 import tx as txm
+        self.vault(self.a)
+        own = app.vault_address()
+        self.funding(self.a, txm.script_of_address(own, 'regtest'), 100_000)
+        (self.a / app.FILES['outpoint']).write_text(f'{txm.parse_tx(bytes.fromhex((self.a / app.FILES["funding"]).read_text().strip())).txid()}:0 100000\n')
+        x, y = self.addr(1), self.addr(2)
+        rows = lambda *r: [dict(to=t, sats=v) for t, v in r]                 # noqa: E731
+        with patch.object(app, 'run_job') as queue:
+            for body, field, why in ((dict(outputs=rows((own, ''))), 'to_0', 'address of this vault'),
+                                     (dict(outputs=rows((x, '1000'), (x, ''))), 'to_1', 'paid in row 1'),
+                                     (dict(outputs=rows((x, ''), (y, ''))), 'sats_1', 'One address only'),
+                                     (dict(outputs=rows((x, '1000'))), 'sats_0', 'Leave one amount empty'),
+                                     (dict(outputs=rows((x, '')), change=True), 'sats_0', 'Enter an amount for each'),
+                                     (dict(outputs=rows((x, '200'), (y, ''))), 'sats_0', 'At least 330'),
+                                     (dict(outputs=rows((x, '97000')), change=True), 'sats_0', 'too little for a vault'),
+                                     (dict(outputs=rows((x, '99000'), (y, ''))), 'sats_1', 'too little to pay out')):
+                with self.assertRaises(app.FieldError, msg=body) as e: app.dispatch(app.api_spend, dict(fee_rate=2, **body))
+                self.assertEqual(e.exception.field, field, body); self.assertIn(why, str(e.exception), body)
+            with self.assertRaises(app.Confirm) as e:                       # change worth less than its own spend: asked
+                app.dispatch(app.api_spend, dict(fee_rate=2, outputs=rows((x, '93000')), change=True))
+            self.assertEqual(e.exception.key, 'small_change_ok'); self.assertEqual(e.exception.value, 100_000 - 93_000 - 2 * app.spend_vbytes('segwit', '64', [x], True))
+            queue.assert_not_called()
+        self.assertEqual(sorted(p.name for p in Path(app.STATE['home']).iterdir()), ['A', 'B'])     # no change vault made
+        self.vault(self.b, 'legacy')
+        self.funding(self.b, app.lock_of('legacy', '92').script, 50_000)
+        lock = app.legacy_four.from_json(json.loads((self.b / app.FILES['lock']).read_text()))
+        self.funding(self.b, lock.script, 50_000)
+        with patch.object(app, 'run_job') as queue:
+            for body in (dict(outputs=rows((x, '1000'), (y, ''))), dict(outputs=rows((x, '1000')), change=True)):
+                with self.assertRaisesRegex(ValueError, 'Legacy PQSB pays one address'): app.dispatch(app.api_spend, dict(fee_rate=2, **body))
+            queue.assert_not_called()
+
+    def change_spend(self):
+        """A SegWit vault in A, funded, whose spend with change runs as far as the command line would take it here: the
+        change vault made by `p2wsh new`, then the spend written. (the job's steps, the parent, the change vault)"""
+        from qsb2 import tx as txm
+        self.vault(self.a)
+        f = self.funding(self.a, txm.script_of_address(app.vault_address(), 'regtest'), 100_000)
+        (self.a / app.FILES['outpoint']).write_text(f'{f.txid()}:0 100000\n')
+        steps = []
+
+        def job(kind, args, env_extra=None, done=None, then=None):
+            steps.append(list(map(str, args)))
+            if args[1] == 'new':                                            # p2wsh new: the change vault's secrets
+                lock = app.LOCKS['segwit'].level(int(args[4]))
+                Path(args[2]).write_text(json.dumps(app.MODES['segwit'].to_json(lock, args[6])))
+                nxt = then(0, [f'fund once: {txm.p2wsh_address(args[6], lock.script)}'])
+                if nxt: job(kind, nxt[0], done=nxt[1], then=nxt[2])
+            else:                                                           # p2wsh spend: the outputs as asked, written
+                tos = [args[i + 1] for i, a in enumerate(args) if a == '--to']
+                outs = cli.pay_outputs(tos, int(args[args.index('--amount') + 1]), int(args[args.index('--fee') + 1]), 'regtest')
+                t = txm.Tx(2, 0); t.inputs.append(txm.Input(f.txid(), 0)); t.outputs = outs
+                Path(args[2]).with_name(app.FILES['spend']).write_text(t.serialize().hex() + '\n')
+                done(0, [])
+        with patch.object(app, 'run_job', side_effect=job):
+            app.dispatch(app.api_spend, dict(fee_rate=2, outputs=[dict(to=self.addr(1), sats='40000')], change=True))
+        return steps, str(self.a), str(Path(app.STATE['home']) / 'vault-01')
+
+    def test_the_change_vault_is_made_before_the_search_and_funded_by_the_spend(self):
+        from qsb2 import tx as txm
+        steps, parent, child = self.change_spend()
+        self.assertEqual([s[:2] for s in steps], [['p2wsh', 'new'], ['p2wsh', 'spend']])       # one job: the vault, then the spend
+        caddr = app.vault_checked(child)['address']
+        self.assertEqual([steps[1][i + 1] for i, a in enumerate(steps[1]) if a == '--to'], [f'{self.addr(1)}:40000', caddr])
+        raw = (self.a / app.FILES['spend']).read_text().strip(); t = txm.parse_tx(bytes.fromhex(raw))
+        self.assertEqual((Path(child) / app.FILES['funding']).read_text().strip(), raw)          # the spend is its funding
+        self.assertEqual((Path(child) / app.FILES['outpoint']).read_text().strip(), f'{t.txid()}:1 {t.outputs[1][0]}')
+        self.assertEqual(app.vault_problem(child), '')
+        s = app.state()
+        self.assertEqual(s['change'], dict(name='vault-01', sats=t.outputs[1][0], funded=True))
+        v = {x['name']: x for x in s['vaults']}['vault-01']
+        self.assertEqual((v['status'], v['change_from'], v['waiting'], v['sats']), ('funded', 'A', False, t.outputs[1][0]))
+        self.assertEqual(t.outputs[1][0], 100_000 - 40_000 - 2 * app.spend_vbytes('segwit', '64', [self.addr(1)], True))
+
+    def test_a_funding_cut_short_between_the_spend_and_the_change_vault_is_finished_at_the_next_look(self):
+        steps, parent, child = self.change_spend()
+        for name in ('funding', 'outpoint'): (Path(child) / app.FILES[name]).unlink()     # as if stopped before settle_change
+        self.assertTrue(app.change_of(child))                                           # waiting, and the spend pays it
+        app.STATE.update(folder=child); app.state()
+        self.assertEqual((Path(child) / app.FILES['funding']).read_text().strip(), (self.a / app.FILES['spend']).read_text().strip())
+
+    def test_a_vault_that_waits_for_change_takes_no_payment_and_is_not_opened_at_the_start(self):
+        from qsb2 import tx as txm
+        self.vault(self.a); self.vault(self.b)
+        (self.b / app.FILES['change_of']).write_text('../A\n'); (self.a / app.FILES['change']).write_text('../B\n')
+        app.STATE.update(folder=str(self.b))
+        s = app.state()
+        self.assertEqual((s['address'], s['change_of']), ('', 'A'))           # no address to pay: it waits for A's change
+        pay = txm.Tx(2, 0); pay.inputs.append(txm.Input('33' * 32, 0))
+        pay.outputs.append((50_000, txm.script_of_address(app.vault_checked()['address'], 'regtest')))
+        with patch.object(app, 'NODE', Mock()) as node:
+            for step, body in ((app.api_lock_paid, {'hex': pay.serialize().hex()}), (app.api_node_pay, {'sats': 50_000})):
+                with self.assertRaisesRegex(ValueError, 'takes the change of A', msg=step.__name__): app.dispatch(step, body)
+            node.call.assert_not_called()
+        with patch.object(wizard, 'A', app), patch.object(wizard, 'say'), patch.object(wizard, 'payment') as paid:
+            with self.assertRaisesRegex(ValueError, 'takes the change of A'): wizard.fund('segwit')
+            paid.assert_not_called()
+        app.open_latest()
+        self.assertEqual(app.STATE['folder'], str(self.a))
+        self.spent(self.a)                                                   # A's spend pays someone else: B is free again
+        app.STATE.update(folder=str(self.b))
+        self.assertIsNone(app.change_of()); self.assertNotEqual(app.state()['address'], '')
+
+    def test_the_regtest_node_finds_a_spend_mined_by_any_of_its_outputs(self):
+        from qsb2 import tx as txm
+        self.vault(self.a)
+        t = txm.Tx(2, 0); t.inputs.append(txm.Input('44' * 32, 0)); t.outputs += [(1_000, self.W), (2_000, self.S)]
+        (self.a / app.FILES['spend']).write_text(t.serialize().hex() + '\n')
+        node = Mock(); node.call.side_effect = lambda m, *a: 110 if m == 'getblockcount' else None if a[1] == 0 else {'confirmations': 3}
+        with patch.object(app, 'NODE', node):                                 # output 0 is spent already; 1 is not
+            self.assertEqual(app.spend_mined(), dict(txid=t.txid(), height=108))
+
+    def test_the_wizard_asks_for_each_address_then_where_the_rest_goes(self):
+        x, y = self.addr(1), self.addr(2)
+        script = {'to': x, 'sats': '1000', 'then_0': 'a', 'to_1': y, 'sats_1': '2,500', 'then_1': 'c'}
+        app.STATE.update(network='regtest')
+        with patch.object(wizard, 'A', app), patch.object(wizard, 'ANSWERS', lambda k: script[k]), patch.object(wizard, 'say'):
+            self.assertEqual(wizard.recipients('segwit'), ([dict(to=x, sats='1000'), dict(to=y, sats='2500')], True))
+            script.update(then_0='a', sats_1='')
+            self.assertEqual(wizard.recipients('segwit'), ([dict(to=x, sats='1000'), dict(to=y, sats='')], False))
+            self.assertEqual(wizard.recipients('legacy'), ([dict(to=x, sats='')], False))
+
 
 if __name__ == '__main__':
     unittest.main()

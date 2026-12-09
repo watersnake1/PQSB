@@ -22,7 +22,7 @@ from . import ecc, predicate as pr
 from .script import (OP_2DROP, OP_DROP, OP_OVER, OP_PICK, OP_ROLL, OP_MIN, OP_SIZE, OP_EQUALVERIFY, OP_HASH160,
                      OP_CHECKSIGVERIFY, OP_CODESEPARATOR, OP_CHECKSIG, push, num, hash160, count_ops, separators_after,
                      encode_num)
-from .tx import SEQ_NO_RELATIVE
+from .tx import SEQ_NO_RELATIVE, outputs_size
 
 N = ecc.N
 ENTRIES = 90
@@ -163,7 +163,8 @@ class Lock:
         return [last] + [x for g in reversed(groups) for x in g] + [self.script]
 
     def spend_vsize(self, out_script):
-        """The most virtual bytes a spend paying one output with out_script can take: every witness item at its
+        """The most virtual bytes a spend can take that pays out_script, one script or a list of them, one output
+        each: every witness item at its
         longest. T has its position's length, and only the last signature (71 to 73 bytes) and a position's number
         (0 or 1 byte up to 128 entries) can be shorter, so a spend is at most 1 vB under this. 1,130 with 10 positions
         over 90 entries and a P2WPKH output; 12 more for a P2WSH or Taproot output. The locks made later have their
@@ -173,7 +174,7 @@ class Lock:
         items.append(len(self.script))
         size = lambda n: 1 if n < 253 else 3                               # a length's own bytes
         witness = 2 + size(len(items)) + sum(size(n) + n for n in items)   # the marker and flag, the count, the items
-        base = 4 + 1 + 41 + 1 + 8 + size(len(out_script)) + len(out_script) + 4
+        base = 4 + 1 + 41 + outputs_size(out_script) + 4
         return -(-(4 * base + witness) // 4)
 
     # ---- figures

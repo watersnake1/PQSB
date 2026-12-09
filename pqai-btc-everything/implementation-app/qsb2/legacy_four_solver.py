@@ -72,6 +72,18 @@ def _codes(lock):
     return strip_separators(lock.script), strip_separators(lock.script[lock.seps[0][1]:])
 
 
+def outputs_fit(lock, outpoint, outputs):
+    """'' when the solver's builds can search a spend of the lock paying these outputs, else why not. In a legacy
+    digest the outputs themselves follow the nonce, and the nonce search takes at most 119 bytes from the block that
+    holds it to the end (legacy._digest_at): room for one output, its script at most 34 bytes, at every level."""
+    pre = legacy._Pre(outpoint, outputs)
+    rest = struct.pack('<I', 0) + pre.outs + struct.pack('<II', 0, 1)
+    try:
+        for code in _codes(lock): _digest_at(pre.head + varint(len(code)) + code, rest)
+    except ValueError as e: return str(e)
+    return ''
+
+
 def nonce_digests(lock, pre, seq, locktime):
     """(z0, z1) of component 0 at this nonce."""
     codeX, codeY = _codes(lock)

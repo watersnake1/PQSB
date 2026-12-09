@@ -81,16 +81,46 @@ are listed, the rest are in a dropdown under them, and Show filters the list by 
    payment** asks mempool.space for the transaction, which sends it the txid. To send nothing there, paste the raw
    transaction yourself instead. That transaction is the funding: the page keeps it as `FUND.hex`, and its output and
    amount in `FUND.outpoint.txt`.
-3. **The spend.** Give your address and a fee in sat/vB, at least 1. The page sizes the spend for the address it pays,
+3. **The spend.** Give the address to pay, or several (see below), and a fee in sat/vB, at least 1. The page sizes the
+   spend for the addresses it pays,
    from the lock's own sizes: at most 1,180 vB to a P2WPKH address (1,065 vB at levels 77, 85 and 93; for an earlier
    lock, with pins, 1,061 to 1,125 vB), and 12 vB more to a
-   P2WSH or Taproot address, so the fee never comes out under the rate you gave. `p2wsh spend` searches, checks the
+   P2WSH or Taproot address, and 31 vB (P2WPKH) or 43 vB (P2WSH, Taproot, a change vault) for each output past the
+   first, so the fee never comes out under the rate you gave. `p2wsh spend` searches, checks the
    spend with the model and the consensus library, and writes `LOCK.spend.hex` only if both accept it. It refuses a
    fee under 1 sat/vB, which many nodes do not relay, before the search and again before it writes: the lock is then
    not spent, and the command can be run again (`--low-fee` writes such a spend all the same). The spend is then built,
    not sent: copy its hex and broadcast it, from a broadcast page such as <https://mempool.space/tx/push> or
    <https://blockstream.info/tx/push>, or with `bitcoin-cli sendrawtransaction` on a node of yours. **Check that it is
    mined** asks mempool.space, which sends it the spend's txid; once it is mined the vault is spent.
+
+## Several addresses, and change to a new vault
+
+A vault is spent whole. In step 3 of SegWit PQSB, **Add an address** pays more than one address, each with its amount
+in sats. What is left after the amounts and the fee goes, as you choose, either to the one address whose amount is left
+empty, or to **a new vault, as change**:
+
+* The change never goes back to the vault being spent, and the page and the terminal refuse its address, as they
+  refuse an address paid twice: a second spend of a vault's secrets would show more of them.
+* The new vault is made when the spend is asked for, before the search, since its address is one of the spend's
+  outputs: the next vault of the vaults folder, SegWit PQSB at the level of the vault spent (for an earlier lock, the
+  nearest level of the lock with tags above it). Its folder holds `CHANGE.of.txt`, naming the vault whose change it
+  takes, and that vault's folder `CHANGE.txt`, naming it. The change vault and the spend are one step: if the search
+  does not finish, nothing is signed, and the next try takes the same change vault.
+* Once the spend is built, it is the change vault's funding: its `FUND.hex`, with its output in `FUND.outpoint.txt`,
+  as a payment to it would be. The list shows it funded, "change of" the vault spent, and step 3 of the vault spent
+  names it with its amount. It can be spent once that spend is mined, with a spend of its own, about as large: the
+  page refuses change too small to pay for that at 1 sat/vB, and asks first when that spend at the same rate would
+  take more than half of it.
+* Until its funding is known, a change vault takes no other payment, since a vault takes one: it shows no address,
+  refuses a payment and the regtest wallet's, and is not the vault opened at the start. Should the vault spent build
+  its spend without change after all, the change vault is free again, an ordinary vault.
+
+In the terminal, `tools/pqsb_cli.py` asks for each address and its amount in turn: an amount left empty takes the rest,
+and after an amount it asks for another address (`a`) or the rest to a new vault, as change (`c`).
+
+Legacy PQSB pays one address, with no change: in a legacy signature the outputs come after the nonce the solver
+searches, and its builds have room for one output only. To split a payment, use SegWit PQSB.
 
 ## The steps, Legacy PQSB
 

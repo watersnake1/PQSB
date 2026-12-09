@@ -328,12 +328,47 @@ def _not_counted(fig):
                'and no estimate, since no rate is known for one of them'))
 
 
+def pay_outputs(tos, amount, fee, network, own=()):
+    """The outputs [(sats, script)] of a spend of `amount` sats with this fee, in the order given, from --to values:
+    ADDRESS:SATS pays that many, a bare ADDRESS takes the rest. At most one takes the rest; with none, the amounts and
+    the fee must add up to the coin exactly, so that nothing is left over to the fee unasked. `own`: the scripts the
+    coin is locked by. A spend never pays them: a second spend of a lock would show more of its openings. SystemExit
+    says what is wrong."""
+    if isinstance(tos, str): tos = [tos]
+    if not tos: raise SystemExit('--to: at least one address to pay')
+    outs, rest = [], None
+    for t in tos:
+        addr, sep, sats = str(t).strip().partition(':')            # an address has no colon
+        try: spk = script_of_address(addr, network)
+        except (ValueError, IndexError, OverflowError): raise SystemExit(f'--to {t}: not an address of {network}') from None
+        if spk in own: raise SystemExit(f'--to {addr}: the address of the coin this spend takes. A lock is spent once: pay any '
+                                        'change to a new lock')
+        if any(s == spk for _, s in outs): raise SystemExit(f'--to {addr}: named twice; give it one output with the sum')
+        if not sep:
+            if rest is not None: raise SystemExit('--to: one address only may take the rest; give the others :SATS')
+            rest = len(outs); outs.append((None, spk)); continue
+        if not sats.isdigit() or int(sats) <= 0: raise SystemExit(f'--to {t}: the amount after the colon is in sats, above 0')
+        outs.append((int(sats), spk))
+    paid = sum(v for v, _ in outs if v is not None)
+    if rest is not None: outs[rest] = (amount - fee - paid, outs[rest][1])
+    elif paid + fee != amount:
+        raise SystemExit(f'the outputs ({paid:,} sats) and the fee ({fee:,}) do not add up to the coin\'s {amount:,} sats: '
+                         'name one address without an amount to take the rest')
+    for i, (v, spk) in enumerate(outs):
+        if v < dust(spk): raise SystemExit('the fee leaves too little to pay out' if i == rest else
+                                           f'--to: an output of {v:,} sats is under the {dust(spk)} sats nodes relay')
+    return outs
+
+
 def p2wsh_build_spend(lock, network, outpoint, amount, to, fee, how=None, log=print, pair=None):
+    """The spend of the coin outpoint, of `amount` sats, found by the search. to: an address, paid all but the fee, or
+    a list of outputs [(sats, script)], their sum and the fee the whole coin. The outputs enter the signature only
+    through the digest of them all (BIP 143), so their number changes nothing in the search."""
     txid, vout = outpoint.split(':')
-    out = amount - fee
-    if out < dust(script_of_address(to, network)): raise SystemExit('the fee leaves too little to pay out')
+    outs = pay_outputs(to, amount, fee, network) if isinstance(to, str) else list(to)
+    if sum(v for v, _ in outs) + fee != amount: raise SystemExit('the outputs and the fee do not add up to the coin')
     tx = Tx(2, 0); tx.inputs.append(Input(txid, int(vout)))
-    tx.outputs.append((out, script_of_address(to, network)))
+    tx.outputs = outs
     if pair:
         sol, fig = hybrid.search_p2wsh(lock, tx, amount, pair['gpu'], pair['cpu'], log=log, cpu_threads=pair['cpu_threads'])
         by = ', '.join(f'{n} {t:,}, started {fig["runs"][n]} time(s)' for n, t in fig['tries_by'].items())
@@ -388,9 +423,11 @@ def _build_p2wsh_spend(a, d):
         print(f'{a.file}: an earlier SegWit PQSB lock ({_p2wsh_words(lock)}): no longer made, spent as before')
     _p2wsh_coin(a, lock)
     pair = _pair(a)
-    most = lock.spend_vsize(script_of_address(a.to, d['network'])) if hasattr(lock, 'spend_vsize') else 0   # before the search,
-    if a.fee < most - 1 and not a.low_fee: sys.exit(_low_fee(a.fee, most))                                   # which can be long
-    tx = p2wsh_build_spend(lock, d['network'], a.outpoint, a.amount, a.to, a.fee, 'python' if a.python else a.solver, pair=pair)
+    outs = pay_outputs(a.to, a.amount, a.fee, d['network'], own=(b'\x00\x20' + hashlib.sha256(lock.script).digest(),))
+    most = lock.spend_vsize([s for _, s in outs]) if hasattr(lock, 'spend_vsize') else 0   # before the search, which can be long
+    if a.fee < most - 1 and not a.low_fee: sys.exit(_low_fee(a.fee, most))
+    if len(outs) > 1: print(f'paying {len(outs)} outputs: ' + ', '.join(f'{v:,} sats' for v, _ in outs) + f'; fee {a.fee:,}')
+    tx = p2wsh_build_spend(lock, d['network'], a.outpoint, a.amount, outs, a.fee, 'python' if a.python else a.solver, pair=pair)
     good, why, _ = model.run(lock.script, tx.inputs[0].witness[:-1], tx, 0, a.amount, legacy=False)
     c = check.consensus(tx.serialize().hex(), open(a.funding).read().strip(), tx.inputs[0].vout) if a.funding else None
     print(f'model: {why}; consensus library: {_yes(c) if a.funding else "not run (no --funding)"}; '
@@ -418,21 +455,27 @@ def cmd_p2wsh_demo(a):
         vout = next(i for i, (v, spk) in enumerate(fund.outputs) if spk == b'\x00\x20' + hashlib.sha256(lock.script).digest())
         node.call('generatetoaddress', 1, node.addr)
         amount = fund.outputs[vout][0]
-        tx = p2wsh_build_spend(lock, 'regtest', f'{fid}:{vout}', amount, node.call('getnewaddress'), 2_000,
+        if a.outputs < 1: sys.exit('--outputs: at least 1')
+        fee = 2_000 + 43 * 2 * (a.outputs - 1)            # 2 sat/vB on the outputs past the first, at their longest
+        share = (amount - fee) // a.outputs
+        tos = [f'{node.call("getnewaddress")}:{share}' for _ in range(a.outputs - 1)] + [node.call('getnewaddress')]
+        tx = p2wsh_build_spend(lock, 'regtest', f'{fid}:{vout}', amount, pay_outputs(tos, amount, fee, 'regtest'), fee,
                                'python' if a.python else a.solver, pair=pair)
         raw = tx.serialize().hex()
         print(f'  the spend leaves a forger {lock.left:,} arrangements of its openings; the bound for it 2^{math.log2(lock.forgery_bound(lock.left)):.2f}')
         good, why, peak = model.run(lock.script, tx.inputs[0].witness[:-1], tx, 0, amount, legacy=False)
-        print(f'spend: {len(tx.inputs[0].witness)} witness items, vsize {tx.vsize():,}; model: {why}; '
+        print(f'spend: {len(tx.inputs[0].witness)} witness items, {len(tx.outputs)} output(s), vsize {tx.vsize():,} '
+              f'(at most {lock.spend_vsize([s for _, s in tx.outputs]):,}); model: {why}; '
               f'consensus library: {_yes(check.consensus(raw, fund_hex, vout))}')
         print('mempool under default relay rules:', check.verdict(node.call('testmempoolaccept', [raw])[0]))
         node.call('sendrawtransaction', raw); node.call('generatetoaddress', 1, node.addr)
         print('mined:', node.call('gettransaction', fid)['confirmations'] == 2 and
               node.call('getrawtransaction', tx.txid(), True, node.call('getbestblockhash'))['confirmations'] == 1)
-        bad = Tx(2, tx.locktime); bad.inputs.append(Input(fid, vout, tx.inputs[0].sequence, witness=tx.inputs[0].witness))
-        bad.outputs = [(tx.outputs[0][0] - 1, tx.outputs[0][1])]
-        print('the same witness paying one satoshi less: model', model.run(lock.script, bad.inputs[0].witness[:-1], bad, 0,
-              amount, legacy=False)[1] + ';', 'consensus library', _yes(check.consensus(bad.serialize().hex(), fund_hex, vout)))
+        for k in range(len(tx.outputs)):                  # every output is signed: one satoshi less on any is refused
+            bad = Tx(2, tx.locktime); bad.inputs.append(Input(fid, vout, tx.inputs[0].sequence, witness=tx.inputs[0].witness))
+            bad.outputs = [(v - (i == k), spk) for i, (v, spk) in enumerate(tx.outputs)]
+            print(f'the same witness paying one satoshi less on output {k}: model', model.run(lock.script, bad.inputs[0].witness[:-1],
+                  bad, 0, amount, legacy=False)[1] + ';', 'consensus library', _yes(check.consensus(bad.serialize().hex(), fund_hex, vout)))
     finally:
         node.stop()
 
@@ -543,6 +586,8 @@ def legacy_search_how(lock, how=None):
 
 def legacy_build_spend(lock, outpoint, outputs, log=print, how=None, pair=None):
     path = None if pair else legacy_search_how(lock, how)
+    why = legacy_four_solver.outputs_fit(lock, outpoint, outputs) if pair or path else ''
+    if why: raise SystemExit(f'{len(outputs)} output(s): {why}. Pay one address, or search with --python (slow at a real level)')
     if pair:
         seq, lt, sol, fig = hybrid.search_legacy(lock, outpoint, outputs, pair['gpu'], pair['cpu'], log=log,
                                                  cpu_share=pair['cpu_share'], cpu_threads=pair['cpu_threads'])
@@ -595,9 +640,9 @@ def _build_legacy_spend(a, d):
             sys.exit('--funding is not the transaction of --outpoint: it changed since the spend was asked for, and nothing is signed')
         output = int(m[2])
     fid, vout, amt = parse_funding(bytes.fromhex(fund_hex), lock.script, output)
-    outputs = [(amt - a.fee, script_of_address(a.to, d['network']))]
-    if outputs[0][0] < 546: sys.exit('the fee leaves too little to pay out')
-    print(f'funding {fid}:{vout}, {amt:,} sats; paying {outputs[0][0]:,}, fee {a.fee:,}')
+    outputs = pay_outputs(a.to, amt, a.fee, d['network'], own=(lock.script,))
+    if any(v < 546 for v, _ in outputs): sys.exit('the fee leaves too little to pay out')
+    print(f'funding {fid}:{vout}, {amt:,} sats; paying {", ".join(f"{v:,}" for v, _ in outputs)}, fee {a.fee:,}')
     tx, _ = legacy_build_spend(lock, (fid, vout), outputs, how='python' if a.python else a.solver, pair=pair)
     raw = tx.serialize().hex()
     good, why, peak = model.run(lock.script, _scriptsig_stack(tx), tx, 0)
@@ -637,10 +682,11 @@ def cmd_legacy_demo(a):
         print(f'spend: {len(raw) // 2:,} bytes, {len(_scriptsig_stack(tx))} items; model: {why}, peak stack {peak}; '
               f'consensus library: {_yes(check.consensus(raw, fund_hex, vout))}')
         print('spend, mempool under default relay rules:', check.verdict(node.call('testmempoolaccept', [raw])[0]))
-        bad = legacy.spend_tx((fid, vout), tx.inputs[0].sequence, tx.locktime, [(outputs[0][0] - 1, outputs[0][1])])
-        bad.inputs[0].script_sig = tx.inputs[0].script_sig
-        print('the same scriptSig paying one satoshi less: model', model.run(lock.script, _scriptsig_stack(bad), bad, 0)[1] + ';',
-              'consensus library', _yes(check.consensus(bad.serialize().hex(), fund_hex, vout)))
+        for k in range(len(outputs)):                     # every output is signed: one satoshi less on any is refused
+            bad = legacy.spend_tx((fid, vout), tx.inputs[0].sequence, tx.locktime, [(v - (i == k), spk) for i, (v, spk) in enumerate(outputs)])
+            bad.inputs[0].script_sig = tx.inputs[0].script_sig
+            print(f'the same scriptSig paying one satoshi less on output {k}: model', model.run(lock.script, _scriptsig_stack(bad), bad, 0)[1] + ';',
+                  'consensus library', _yes(check.consensus(bad.serialize().hex(), fund_hex, vout)))
         blk = node.call('generateblock', node.addr, [raw])
         print('spend mined with generateblock:', node.call('getrawtransaction', tx.txid(), True, blk['hash'])['confirmations'] == 1)
         fig = tx.search_figures
@@ -793,7 +839,10 @@ def main(argv=None):
     s.add_argument('--level', choices=P2WSH_LEVELS, default='80',
                    help='the forger\'s bound, in bits (see the README)')
     s = w.add_parser('spend'); s.add_argument('file'); s.add_argument('--outpoint', required=True)
-    s.add_argument('--amount', type=int, required=True); s.add_argument('--to', required=True)
+    s.add_argument('--amount', type=int, required=True)
+    s.add_argument('--to', action='append', required=True, metavar='ADDRESS[:SATS]',
+                   help='an address to pay, with :SATS that many sats; without, all that is left after the others and the '
+                        'fee. Give it once for each output: one of them, at most, without an amount')
     s.add_argument('--fee', type=int, required=True); s.add_argument('--solver'); s.add_argument('--python', action='store_true')
     s.add_argument('--funding', help='the funding transaction as hex, for a check by the consensus library')
     s.add_argument('--low-fee', action='store_true', help='write a spend that pays under 1 sat/vB, which many nodes do not relay')
@@ -802,6 +851,7 @@ def main(argv=None):
     s.add_argument('--level', choices=P2WSH_LEVELS, default='80')
     s.add_argument('--real', action='store_true', help='the level\'s real lengths; without it every position at 59 bytes')
     s.add_argument('--pins', action='store_true', help='the earlier lock with pins at this level: no longer made, still spent')
+    s.add_argument('--outputs', type=int, default=1, help='the spend pays this many addresses of the node, in equal parts')
     s.add_argument('--solver', help='the solver to search with; by default the one built in solver/')
     _hybrid_flags(s)
     s = w.add_parser('rate'); s.add_argument('--solver', help='the solver to measure; by default the one built in solver/')
@@ -817,7 +867,10 @@ def main(argv=None):
     s.add_argument('--key', help='sign the input here: a JSON file with the key of an ordinary P2WPKH output')
     s.add_argument('--prev', help='the transaction that paid the key, as hex: its output is checked, and the consensus library runs')
     s = l.add_parser('spend'); s.add_argument('file'); s.add_argument('--funding', required=True)
-    s.add_argument('--to', required=True); s.add_argument('--fee', type=int, required=True)
+    s.add_argument('--to', action='append', required=True, metavar='ADDRESS[:SATS]',
+                   help='as for p2wsh spend. The solver\'s builds take one output of at most 34 bytes of script; more '
+                        'outputs only with --python')
+    s.add_argument('--fee', type=int, required=True)
     s.add_argument('--output', type=int, help='for a funding transaction that pays the lock more than once: the output to '
                                               'spend. The others stay locked for good')
     s.add_argument('--outpoint', help='TXID:OUTPUT of the funding to spend: --funding must be that transaction, and that '

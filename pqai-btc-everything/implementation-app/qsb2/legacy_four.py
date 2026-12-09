@@ -33,6 +33,7 @@ import time
 
 from . import ecc, legacy as ls, predicate as pr
 from .legacy import _Stack, _delete, _dummy_key, _Pre
+from .tx import outputs_size
 from .script import (OP_0, OP_2DUP, OP_OVER, OP_DEPTH, OP_PICK, OP_ROLL, OP_DUP, OP_SIZE, OP_EQUALVERIFY, OP_MIN,
                      OP_HASH160, OP_RIPEMD160, OP_SHA1, OP_SHA256, OP_CODESEPARATOR, OP_CHECKSIG, OP_CHECKSIGVERIFY,
                      OP_CHECKMULTISIGVERIFY, push, num, hash160, count_ops, strip_separators, is_strict_der, MAX_SCRIPT,
@@ -302,8 +303,8 @@ class Lock:
         return b''.join(num(x) if isinstance(x, int) else push(x) for x in items)
 
     def spend_size(self, out_script):
-        """The most bytes a spend paying one output with out_script can take (it has no witness, so these are its
-        virtual bytes too): every scriptSig item at its longest. T has its repetition's length; the co-signature (71
+        """The most bytes a spend can take that pays out_script, one script or a list of them, one output each (it
+        has no witness, so these are its virtual bytes too): every scriptSig item at its longest. T has its repetition's length; the co-signature (71
         to 73 bytes), a signed scalar and the numbers can be a byte shorter. 1,750 at level 124 with a P2WPKH output."""
         n = 0
         for lab in self.witness_labels():
@@ -316,7 +317,7 @@ class Lock:
             elif kind == 'idx': n += len(num(self.K))
             else: n += 1 + 73                                              # the co-signature
         size = lambda k: 1 if k < 253 else 3                               # a length's own bytes
-        return 4 + 1 + 36 + size(n) + n + 4 + 1 + 8 + size(len(out_script)) + len(out_script) + 4
+        return 4 + 1 + 36 + size(n) + n + 4 + outputs_size(out_script) + 4
 
 
 # ---------------------------------------------------------------- the search, on every core
